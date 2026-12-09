@@ -1,0 +1,160 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HJ GPT Trading</title>
+<style>
+*{box-sizing:border-box}
+body{
+margin:0;
+background:#050b14;
+color:white;
+font-family:Arial,sans-serif;
+padding:20px;
+}
+header{
+text-align:center;
+padding:25px 0;
+}
+h1{
+font-size:30px;
+color:#20bfff;
+letter-spacing:2px;
+margin:0;
+text-shadow:0 0 20px #008cff;
+}
+.subtitle{
+color:#92a9c5;
+font-size:12px;
+letter-spacing:3px;
+}
+.panel{
+background:#101d2e;
+border:1px solid #23466a;
+border-radius:18px;
+padding:20px;
+margin-bottom:18px;
+}
+label{
+display:block;
+color:#9db6d2;
+margin-bottom:10px;
+}
+select,button{
+width:100%;
+padding:15px;
+border-radius:12px;
+font-size:16px;
+margin-bottom:15px;
+}
+select{
+background:#071221;
+color:white;
+border:1px solid #315576;
+}
+button{
+background:linear-gradient(120deg,#0065df,#00baff);
+border:none;
+color:white;
+font-weight:bold;
+}
+.status{
+color:#00e6a0;
+font-size:12px;
+text-align:center;
+margin:15px;
+}
+.result{
+text-align:center;
+padding:24px;
+font-size:20px;
+color:#20bfff;
+}
+.grid{
+display:grid;
+grid-template-columns:1fr 1fr;
+gap:12px;
+}
+.tile{
+background:#071221;
+border-radius:12px;
+padding:16px;
+text-align:center;
+color:#8edcff;
+}
+footer{
+text-align:center;
+color:#8393a8;
+font-size:11px;
+line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<header>
+<h1>HJ GPT TRADING</h1>
+<p class="subtitle">SMART MARKET TERMINAL</p>
+<p class="status">● DEMO MODE</p>
+</header>
+
+<div class="panel">
+<label>Select Asset</label>
+<select id="asset">
+<option>EUR/USD</option>
+<option>GBP/USD</option>
+<option>USD/JPY</option>
+<option>EUR/JPY</option>
+<option>AUD/USD</option>
+<option>USD/CAD</option>
+<option>BTC/USD</option>
+<option>ETH/USD</option>
+<option>GOLD</option>
+</select>
+
+<label>Select Timeframe</label>
+<select id="time">
+<option>5 Seconds</option>
+<option>15 Seconds</option>
+<option>30 Seconds</option>
+<option>1 Minute</option>
+<option>3 Minutes</option>
+<option>5 Minutes</option>
+</select>
+
+<button onclick="analyze()">⚡ START ANALYSIS</button>
+
+<div id="result" class="result">
+READY TO ANALYZE
+</div>
+</div>
+
+<div class="panel">
+<h3>Technical Indicators</h3>
+<div class="grid">
+<div class="tile">RSI<br>Offline</div>
+<div class="tile">MACD<br>Offline</div>
+<div class="tile">EMA<br>Offline</div>
+<div class="tile">TREND<br>Offline</div>
+</div>
+</div>
+
+<footer>
+HJ GPT TRADING © 2026<br>
+Educational Demo — No Real Trades<br>
+Market data connection required.
+</footer>
+
+<script>
+function analyze(){
+const asset=document.getElementById("asset").value;
+const time=document.getElementById("time").value;
+document.getElementById("result").textContent=
+asset+" | "+time+" — Awaiting market data";
+}
+</script>
+
+</body>
+</html>
