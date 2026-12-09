@@ -3,158 +3,213 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HJ GPT Trading</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HJ GPT Trading V2</title>
 <style>
 *{box-sizing:border-box}
 body{
-margin:0;
-background:#050b14;
+background:#060c17;
 color:white;
 font-family:Arial,sans-serif;
 padding:20px;
-}
-header{
-text-align:center;
-padding:25px 0;
+margin:0;
 }
 h1{
-font-size:30px;
-color:#20bfff;
-letter-spacing:2px;
-margin:0;
-text-shadow:0 0 20px #008cff;
+color:#38bdf8;
+text-align:center;
+text-shadow:0 0 20px #0284c7;
 }
-.subtitle{
-color:#92a9c5;
+.sub{
+text-align:center;
+color:#94a3b8;
+letter-spacing:2px;
 font-size:12px;
-letter-spacing:3px;
 }
 .panel{
-background:#101d2e;
-border:1px solid #23466a;
-border-radius:18px;
-padding:20px;
-margin-bottom:18px;
+background:#111e30;
+border:1px solid #284669;
+border-radius:20px;
+padding:22px;
+margin-top:25px;
 }
 label{
 display:block;
-color:#9db6d2;
+color:#94a3b8;
 margin-bottom:10px;
 }
 select,button{
 width:100%;
-padding:15px;
+padding:16px;
 border-radius:12px;
 font-size:16px;
-margin-bottom:15px;
+margin-bottom:20px;
 }
 select{
-background:#071221;
+background:#081323;
 color:white;
-border:1px solid #315576;
+border:1px solid #34516e;
 }
 button{
-background:linear-gradient(120deg,#0065df,#00baff);
-border:none;
+background:linear-gradient(90deg,#2563eb,#0ea5e9);
 color:white;
+border:0;
 font-weight:bold;
 }
-.status{
-color:#00e6a0;
-font-size:12px;
+button:disabled{opacity:.5}
+#signal{
+font-size:38px;
+font-weight:bold;
 text-align:center;
-margin:15px;
+padding:20px 0;
+color:#38bdf8;
 }
-.result{
+#details{
 text-align:center;
-padding:24px;
-font-size:20px;
-color:#20bfff;
-}
-.grid{
-display:grid;
-grid-template-columns:1fr 1fr;
-gap:12px;
-}
-.tile{
-background:#071221;
-border-radius:12px;
-padding:16px;
-text-align:center;
-color:#8edcff;
+color:#a7bfd5;
+line-height:1.8;
+white-space:pre-line;
 }
 footer{
 text-align:center;
-color:#8393a8;
-font-size:11px;
-line-height:1.6;
+color:#94a3b8;
+font-size:12px;
+line-height:1.7;
+padding:25px 0;
 }
 </style>
 </head>
 <body>
 
-<header>
 <h1>HJ GPT TRADING</h1>
-<p class="subtitle">SMART MARKET TERMINAL</p>
-<p class="status">● DEMO MODE</p>
-</header>
+<p class="sub">SMART SIGNAL SYSTEM V2.0</p>
 
 <div class="panel">
+
 <label>Select Asset</label>
 <select id="asset">
-<option>EUR/USD</option>
-<option>GBP/USD</option>
-<option>USD/JPY</option>
-<option>EUR/JPY</option>
-<option>AUD/USD</option>
-<option>USD/CAD</option>
-<option>BTC/USD</option>
-<option>ETH/USD</option>
-<option>GOLD</option>
+<option value="BTCUSDT">BTC/USDT</option>
+<option value="ETHUSDT">ETH/USDT</option>
+<option value="SOLUSDT">SOL/USDT</option>
+<option value="XRPUSDT">XRP/USDT</option>
 </select>
 
-<label>Select Timeframe</label>
+<label>Analysis Timeframe</label>
 <select id="time">
-<option>5 Seconds</option>
-<option>15 Seconds</option>
-<option>30 Seconds</option>
-<option>1 Minute</option>
-<option>3 Minutes</option>
-<option>5 Minutes</option>
+<option value="1m">1 Minute</option>
+<option value="3m">3 Minutes</option>
+<option value="5m">5 Minutes</option>
+<option value="15m">15 Minutes</option>
 </select>
 
-<button onclick="analyze()">⚡ START ANALYSIS</button>
+<button id="btn" onclick="analyze()">
+GENERATE SIGNAL
+</button>
 
-<div id="result" class="result">
-READY TO ANALYZE
-</div>
-</div>
+<div id="signal">READY</div>
+<div id="details">Educational Demo</div>
 
-<div class="panel">
-<h3>Technical Indicators</h3>
-<div class="grid">
-<div class="tile">RSI<br>Offline</div>
-<div class="tile">MACD<br>Offline</div>
-<div class="tile">EMA<br>Offline</div>
-<div class="tile">TREND<br>Offline</div>
-</div>
 </div>
 
 <footer>
-HJ GPT TRADING © 2026<br>
-Educational Demo — No Real Trades<br>
-Market data connection required.
+HJ GPT TRADING 2026<br>
+Source: Binance Spot Market<br>
+Technical indicator experiment.<br>
+No guaranteed predictions or real trades.
 </footer>
 
 <script>
-function analyze(){
-const asset=document.getElementById("asset").value;
-const time=document.getElementById("time").value;
-document.getElementById("result").textContent=
-asset+" | "+time+" — Awaiting market data";
+function ema(a,n){
+let v=a[0];
+let k=2/(n+1);
+return a.map(x=>v=x*k+v*(1-k));
+}
+
+function rsi(a,n=14){
+let g=0,l=0;
+for(let i=1;i<=n;i++){
+let d=a[i]-a[i-1];
+g+=Math.max(d,0);
+l+=Math.max(-d,0);
+}
+g/=n;l/=n;
+for(let i=n+1;i<a.length;i++){
+let d=a[i]-a[i-1];
+g=(g*(n-1)+Math.max(d,0))/n;
+l=(l*(n-1)+Math.max(-d,0))/n;
+}
+return l===0?(g===0?50:100):100-100/(1+g/l);
+}
+
+async function analyze(){
+let asset=document.getElementById("asset").value;
+let time=document.getElementById("time").value;
+let signal=document.getElementById("signal");
+let details=document.getElementById("details");
+let btn=document.getElementById("btn");
+
+btn.disabled=true;
+signal.style.color="#38bdf8";
+signal.textContent="ANALYZING...";
+details.textContent="Connecting to market data...";
+
+try{
+let url="https://data-api.binance.vision/api/v3/klines?symbol="
++asset+"&interval="+time+"&limit=150";
+
+let res=await fetch(url);
+if(!res.ok)throw Error("Market unavailable");
+
+let data=await res.json();
+if(!Array.isArray(data))throw Error("Invalid data");
+
+let closed=data.filter(x=>x[6]<Date.now());
+let a=closed.map(x=>Number(x[4]));
+if(a.length<60||a.some(x=>!Number.isFinite(x)))
+throw Error("Insufficient data");
+
+let minutes=parseInt(time);
+if(Date.now()-closed.at(-1)[6]>minutes*120000)
+throw Error("Stale data");
+
+let e12=ema(a,12);
+let e26=ema(a,26);
+let macd=e12.map((x,i)=>x-e26[i]);
+let macdSignal=ema(macd,9);
+let r=rsi(a);
+let fast=ema(a,9).at(-1);
+let slow=ema(a,21).at(-1);
+let m=macd.at(-1);
+let s=macdSignal.at(-1);
+
+let result="WAIT";
+let color="#facc15";
+
+if(fast>slow&&m>s&&r>50&&r<70){
+result="DEMO BUY";
+color="#22c55e";
+}
+else if(fast<slow&&m<s&&r<50&&r>30){
+result="DEMO SELL";
+color="#ef4444";
+}
+
+signal.textContent=result;
+signal.style.color=color;
+details.textContent=
+asset+" | "+time+
+"\nLast closed price: "+a.at(-1)+
+"\nRSI: "+r.toFixed(2)+
+"\nCandle: "+new Date(closed.at(-1)[6]).toLocaleString()+
+"\nUnvalidated experimental signal";
+
+}catch(e){
+signal.textContent="OFFLINE";
+signal.style.color="#facc15";
+details.textContent="Data unavailable. No signal generated.";
+}finally{
+btn.disabled=false;
+}
 }
 </script>
-
 </body>
 </html>
