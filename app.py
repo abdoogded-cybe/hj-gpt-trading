@@ -18,11 +18,53 @@ SYMBOLS = [
     "USDCAD_otc"
 ]
 
+lock = threading.Lock()
 prices = {}
 connected = []
-lock = threading.Lock()
 status = "CONNECTING"
 last_error = None
+events_received = 0
+
+
+def process_event(event, payload):
+    global status, connected, last_error, events_received
+
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return
+
+    if not isinstance(data, dict):
+        return
+
+    with lock:
+        events_received += 1
+
+        if event == "connected":
+            connected = data.get("symbols", [])
+            status = "CONNECTED"
+            last_error = None
+
+        elif event == "tick" or "price" in data:
+            symbol = data.get("symbol")
+
+            try:
+                price = float(data["price"])
+            except (KeyError, ValueError, TypeError):
+                return
+
+            if symbol in SYMBOLS and math.isfinite(price) and price > 0:
+                prices[symbol] = {
+                    "price": price,
+                    "received_at": time.time()
+                }
+
+                status = "CONNECTED"
+                last_error = None
+
+                if symbol not in connected:
+                    connected.append(symbol)
+
 
 def stream_market():
     global status, connected, last_error
@@ -31,13 +73,14 @@ def stream_market():
 
     while True:
         try:
-            print("Connecting to OTCharts...", flush=True)
+            print("Connecting to OTCharts", flush=True)
 
             with requests.get(
                 "https://otcharts.com/v1/stream",
                 headers={
                     "Authorization": "Bearer " + API_KEY,
-                    "Accept": "text/event-stream"
+                    "Accept": "text/event-stream",
+                    "Accept-Encoding": "identity"
                 },
                 params={
                     "venue": "otc",
@@ -47,80 +90,59 @@ def stream_market():
                 timeout=(15, 60)
             ) as response:
 
-                print(
-                    "OTCharts HTTP:",
-                    response.status_code,
-                    flush=True
-                )
-
                 response.raise_for_status()
-                response.encoding = "utf-8"
 
-                content_type = response.headers.get(
-                    "Content-Type", ""
-                )
+                with lock:
+                    status = "STREAM_OPEN"
 
-                if "text/event-stream" not in content_type:
-                    raise ValueError("Invalid stream content type")
+                print("HTTP:", response.status_code, flush=True)
 
+                buffer = bytearray()
                 event = ""
-                lines = []
+                data_lines = []
+                first_lines = 0
 
-                for line in response.iter_lines(
-                    chunk_size=1,
-                    decode_unicode=True
-                ):
-                    if line.startswith("event:"):
-                        event = line[6:].strip()
+                for chunk in response.iter_content(chunk_size=1024):
+                    if not chunk:
+                        continue
 
-                    elif line.startswith("data:"):
-                        lines.append(line[5:].strip())
+                    buffer.extend(chunk)
 
-                    elif line == "":
-                        if not lines:
+                    if len(buffer) > 1048576:
+                        raise ValueError("Stream buffer limit")
+
+                    while b"\n" in buffer:
+                        raw, _, remaining = buffer.partition(b"\n")
+                        buffer = bytearray(remaining)
+
+                        line = raw.decode(
+                            "utf-8", errors="replace"
+                        ).rstrip("\r")
+
+                        if first_lines < 10:
+                            print(
+                                "SSE line type:",
+                                line.split(":", 1)[0][:30],
+                                flush=True
+                            )
+                            first_lines += 1
+
+                        if line.startswith("event:"):
+                            event = line[6:].strip()
+
+                        elif line.startswith("data:"):
+                            data_lines.append(line[5:].strip())
+
+                        elif line == "":
+                            if data_lines:
+                                process_event(
+                                    event,
+                                    "\n".join(data_lines)
+                                )
+                                delay = 10
+
                             event = ""
-                            continue
-
-                        try:
-                            data = json.loads("\n".join(lines))
-                        except ValueError:
-                            event = ""
-                            lines = []
-                            continue
-
-                        if isinstance(data, dict):
-                            with lock:
-                                if event == "connected":
-                                    connected = data.get(
-                                        "symbols", []
-                                    )
-                                    status = "CONNECTED"
-                                    last_error = None
-                                    delay = 10
-
-                                    print(
-                                        "Connected:", connected,
-                                        flush=True
-                                    )
-
-                                elif event == "tick":
-                                    symbol = data.get("symbol")
-                                    try:
-                                        price = float(data["price"])
-                                    except (KeyError, ValueError, TypeError):
-                                        price = 0
-
-                                    if symbol in SYMBOLS and math.isfinite(price) and price > 0:
-                                        prices[symbol] = {
-                                            "price": price,
-                                            "received_at": time.time()
-                                        }
-                                        status = "CONNECTED"
-                                        last_error = None
-                                        delay = 10
-
-                        event = ""
-                        lines = []
+                            data_lines = []
 
                 raise ConnectionError("Stream closed")
 
@@ -129,15 +151,13 @@ def stream_market():
 
             if isinstance(e, requests.HTTPError):
                 if e.response is not None:
-                    error += " HTTP " + str(
-                        e.response.status_code
-                    )
+                    error += " HTTP " + str(e.response.status_code)
 
             print("OTCharts error:", error, flush=True)
 
             with lock:
-                last_error = error
                 status = "RECONNECTING"
+                last_error = error
                 connected = []
                 prices.clear()
 
@@ -147,13 +167,7 @@ def stream_market():
 
 @app.route("/")
 def home():
-    with lock:
-        return jsonify({
-            "bot": "HJ GPT Trading",
-            "mode": "DEMO",
-            "status": status,
-            "error": last_error
-        })
+    return market_prices()
 
 
 @app.route("/api/prices")
@@ -168,11 +182,14 @@ def market_prices():
         }
 
         return jsonify({
+            "bot": "HJ GPT Trading",
+            "mode": "DEMO",
             "status": status,
             "connected": connected,
             "prices": fresh,
+            "events_received": events_received,
             "error": last_error
-        })
+        }), 200, {"Cache-Control": "no-store"}
 
 
 threading.Thread(
