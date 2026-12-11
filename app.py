@@ -32,16 +32,25 @@ def process_event(event, payload):
     try:
         data = json.loads(payload)
     except ValueError:
-        return
-
-    if not isinstance(data, dict):
+        print("Invalid JSON", flush=True)
         return
 
     with lock:
         events_received += 1
 
+        if events_received <= 10:
+            print("SSE event:", event, flush=True)
+            print("Payload type:", type(data).__name__, flush=True)
+
+            if isinstance(data, dict):
+                print("Data keys:", list(data.keys()), flush=True)
+
+        if not isinstance(data, dict):
+            return
+
         if event == "connected":
-            connected = data.get("symbols", [])
+            symbols = data.get("symbols", [])
+            connected = symbols if isinstance(symbols, list) else []
             status = "CONNECTED"
             last_error = None
 
@@ -97,52 +106,31 @@ def stream_market():
 
                 print("HTTP:", response.status_code, flush=True)
 
-                buffer = bytearray()
                 event = ""
                 data_lines = []
-                first_lines = 0
 
-                for chunk in response.iter_content(chunk_size=1024):
-                    if not chunk:
-                        continue
+                for raw in response.iter_lines(chunk_size=1):
 
-                    buffer.extend(chunk)
+                    line = raw.decode(
+                        "utf-8", errors="replace"
+                    ).rstrip("\r")
 
-                    if len(buffer) > 1048576:
-                        raise ValueError("Stream buffer limit")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
 
-                    while b"\n" in buffer:
-                        raw, _, remaining = buffer.partition(b"\n")
-                        buffer = bytearray(remaining)
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
 
-                        line = raw.decode(
-                            "utf-8", errors="replace"
-                        ).rstrip("\r")
-
-                        if first_lines < 10:
-                            print(
-                                "SSE line type:",
-                                line.split(":", 1)[0][:30],
-                                flush=True
+                    elif line == "":
+                        if data_lines:
+                            process_event(
+                                event,
+                                "\n".join(data_lines)
                             )
-                            first_lines += 1
+                            delay = 10
 
-                        if line.startswith("event:"):
-                            event = line[6:].strip()
-
-                        elif line.startswith("data:"):
-                            data_lines.append(line[5:].strip())
-
-                        elif line == "":
-                            if data_lines:
-                                process_event(
-                                    event,
-                                    "\n".join(data_lines)
-                                )
-                                delay = 10
-
-                            event = ""
-                            data_lines = []
+                        event = ""
+                        data_lines = []
 
                 raise ConnectionError("Stream closed")
 
