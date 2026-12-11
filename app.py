@@ -7,13 +7,15 @@ import sqlite3
 import threading
 import requests
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from contextlib import contextmanager
 from flask import Flask, jsonify
 
 app = Flask(__name__)
 
 API_KEY = os.environ["OTCHARTS_API_KEY"].strip()
-DB = "/tmp/hj_market_v2.sqlite3"
+DB = "/tmp/hj_market_v3.sqlite3"
 
 SYMBOLS = [
     "EURUSD_otc",
@@ -23,17 +25,21 @@ SYMBOLS = [
     "USDCAD_otc"
 ]
 
+
 @contextmanager
 def database():
-    db = sqlite3.connect(DB, timeout=30)
+    db = sqlite3.connect(DB, timeout=10)
+
     try:
-        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA busy_timeout=10000")
         db.execute("PRAGMA synchronous=NORMAL")
         yield db
         db.commit()
+
     except Exception:
         db.rollback()
         raise
+
     finally:
         db.close()
 
@@ -61,13 +67,14 @@ def initialize():
         db.execute("DELETE FROM state")
 
 
-def update_state(status, error=""):
+def update_state(status, error="", retry_at=0):
     with database() as db:
         db.executemany(
             "INSERT OR REPLACE INTO state VALUES (?, ?)",
             [
                 ("status", status),
-                ("error", error)
+                ("error", error),
+                ("retry_at", str(retry_at))
             ]
         )
 
@@ -78,6 +85,7 @@ def update_state(status, error=""):
 def process_event(event, payload):
     try:
         data = json.loads(payload)
+
     except ValueError:
         return
 
@@ -91,10 +99,8 @@ def process_event(event, payload):
         try:
             raw = str(data["symbol"]).upper()
 
-            raw = raw.replace("/", "")
-            raw = raw.replace("-", "")
-            raw = raw.replace("_", "")
-            raw = raw.replace(" ", "")
+            for char in ["/", "-", "_", " "]:
+                raw = raw.replace(char, "")
 
             if raw.endswith("OTC"):
                 raw = raw[:-3]
@@ -118,23 +124,51 @@ def process_event(event, payload):
             value = CAST(value AS INTEGER) + 1
         """)
 
+        if event == "connected" or symbol is not None:
+            db.executemany(
+                "INSERT OR REPLACE INTO state VALUES (?, ?)",
+                [
+                    ("status", "CONNECTED"),
+                    ("error", ""),
+                    ("retry_at", "0")
+                ]
+            )
+
         if symbol is not None:
             db.execute("""
                 INSERT OR REPLACE INTO prices
                 VALUES (?, ?, ?)
             """, (symbol, price, time.time()))
 
-            db.executemany(
-                "INSERT OR REPLACE INTO state VALUES (?, ?)",
-                [
-                    ("status", "CONNECTED"),
-                    ("error", "")
-                ]
-            )
+
+def retry_seconds(response, fallback):
+    value = response.headers.get("Retry-After", "")
+
+    try:
+        return max(120, int(value))
+
+    except ValueError:
+        pass
+
+    try:
+        target = parsedate_to_datetime(value)
+
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+
+        seconds = (
+            target - datetime.now(timezone.utc)
+        ).total_seconds()
+
+        return max(120, math.ceil(seconds))
+
+    except (ValueError, TypeError, OverflowError):
+        return fallback
 
 
 def stream_market():
-    delay = 5
+    delay = 15
+    rate_delay = 120
 
     while True:
         try:
@@ -157,10 +191,47 @@ def stream_market():
                 timeout=(15, 90)
             ) as response:
 
-                response.raise_for_status()
-                update_state("STREAM_OPEN")
+                print(
+                    "OTCharts HTTP:",
+                    response.status_code,
+                    flush=True
+                )
 
-                print("HTTP:", response.status_code, flush=True)
+                if response.status_code == 429:
+                    retry = retry_seconds(
+                        response, rate_delay
+                    )
+
+                    update_state(
+                        "RATE_LIMITED",
+                        "HTTP 429",
+                        time.time() + retry
+                    )
+
+                    response.close()
+
+                    print(
+                        "Rate limited. Retry in:",
+                        retry,
+                        flush=True
+                    )
+
+                    time.sleep(retry)
+                    rate_delay = min(rate_delay * 2, 900)
+                    continue
+
+                if response.status_code in (401, 403):
+                    update_state(
+                        "AUTH_ERROR",
+                        "HTTP " + str(response.status_code)
+                    )
+
+                    response.close()
+                    return
+
+                response.raise_for_status()
+
+                update_state("STREAM_OPEN")
 
                 event = ""
                 lines = []
@@ -190,7 +261,9 @@ def stream_market():
                                 event,
                                 "\n".join(lines)
                             )
-                            delay = 5
+
+                            delay = 15
+                            rate_delay = 120
 
                         event = ""
                         lines = []
@@ -210,12 +283,17 @@ def stream_market():
             print("OTCharts error:", error, flush=True)
 
             try:
-                update_state("RECONNECTING", error)
+                update_state(
+                    "RECONNECTING",
+                    error,
+                    time.time() + delay
+                )
+
             except sqlite3.Error:
                 print("Database unavailable", flush=True)
 
             time.sleep(delay)
-            delay = min(delay * 2, 60)
+            delay = min(delay * 2, 300)
 
 
 @app.route("/")
@@ -249,15 +327,20 @@ def market_prices():
         if status == "CONNECTED" and not prices:
             status = "WAITING_FOR_TICKS"
 
+        retry_at = float(state.get("retry_at", 0))
+
         return jsonify({
             "bot": "HJ GPT Trading",
-            "version": "SQLITE-WAL-2",
+            "version": "STREAM-FIX-3",
             "mode": "DEMO",
             "status": status,
             "connected": list(prices.keys()),
             "prices": prices,
             "events_received": int(state.get("events", 0)),
-            "error": state.get("error") or None
+            "error": state.get("error") or None,
+            "retry_in_seconds": max(
+                0, math.ceil(retry_at - now)
+            )
         }), 200, {
             "Cache-Control": "no-store"
         }
@@ -265,7 +348,7 @@ def market_prices():
     except sqlite3.Error:
         return jsonify({
             "bot": "HJ GPT Trading",
-            "version": "SQLITE-WAL-2",
+            "version": "STREAM-FIX-3",
             "status": "DATABASE_UNAVAILABLE",
             "prices": {},
             "error": "Database temporarily unavailable"
