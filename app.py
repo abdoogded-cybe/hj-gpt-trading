@@ -1,13 +1,14 @@
 import os
 import json
 import time
+import math
 import threading
 import requests
 from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-API_KEY = os.environ["OTCHARTS_API_KEY"]
+API_KEY = os.environ["OTCHARTS_API_KEY"].strip()
 
 SYMBOLS = [
     "EURUSD_otc",
@@ -21,12 +22,17 @@ prices = {}
 connected = []
 lock = threading.Lock()
 status = "CONNECTING"
+last_error = None
 
 def stream_market():
-    global status, connected
+    global status, connected, last_error
+
+    delay = 10
 
     while True:
         try:
+            print("Connecting to OTCharts...", flush=True)
+
             with requests.get(
                 "https://otcharts.com/v1/stream",
                 headers={
@@ -41,63 +47,120 @@ def stream_market():
                 timeout=(15, 60)
             ) as response:
 
+                print(
+                    "OTCharts HTTP:",
+                    response.status_code,
+                    flush=True
+                )
+
                 response.raise_for_status()
-                event = ""
                 response.encoding = "utf-8"
+
+                content_type = response.headers.get(
+                    "Content-Type", ""
+                )
+
+                if "text/event-stream" not in content_type:
+                    raise ValueError("Invalid stream content type")
+
+                event = ""
+                lines = []
 
                 for line in response.iter_lines(
                     chunk_size=1,
                     decode_unicode=True
                 ):
-                    if not line:
-                        event = ""
-                        continue
-
                     if line.startswith("event:"):
                         event = line[6:].strip()
 
                     elif line.startswith("data:"):
-                        try:
-                            data = json.loads(line[5:].strip())
-                        except ValueError:
+                        lines.append(line[5:].strip())
+
+                    elif line == "":
+                        if not lines:
+                            event = ""
                             continue
 
-                        with lock:
-                            if event == "connected":
-                                connected = data.get("symbols", [])
-                                status = "CONNECTED"
+                        try:
+                            data = json.loads("\n".join(lines))
+                        except ValueError:
+                            event = ""
+                            lines = []
+                            continue
 
-                            elif event == "tick":
-                                symbol = data.get("symbol")
+                        if isinstance(data, dict):
+                            with lock:
+                                if event == "connected":
+                                    connected = data.get(
+                                        "symbols", []
+                                    )
+                                    status = "CONNECTED"
+                                    last_error = None
+                                    delay = 10
 
-                                if symbol in SYMBOLS:
-                                    prices[symbol] = {
-                                        "price": data.get("price"),
-                                        "received_at": time.time()
-                                    }
+                                    print(
+                                        "Connected:", connected,
+                                        flush=True
+                                    )
 
-        except Exception:
-            pass
+                                elif event == "tick":
+                                    symbol = data.get("symbol")
+                                    try:
+                                        price = float(data["price"])
+                                    except (KeyError, ValueError, TypeError):
+                                        price = 0
 
-        with lock:
-            status = "RECONNECTING"
-            connected = []
-            prices.clear()
+                                    if symbol in SYMBOLS and math.isfinite(price) and price > 0:
+                                        prices[symbol] = {
+                                            "price": price,
+                                            "received_at": time.time()
+                                        }
+                                        status = "CONNECTED"
+                                        last_error = None
+                                        delay = 10
 
-        time.sleep(10)
+                        event = ""
+                        lines = []
+
+                raise ConnectionError("Stream closed")
+
+        except Exception as e:
+            error = type(e).__name__
+
+            if isinstance(e, requests.HTTPError):
+                if e.response is not None:
+                    error += " HTTP " + str(
+                        e.response.status_code
+                    )
+
+            print("OTCharts error:", error, flush=True)
+
+            with lock:
+                last_error = error
+                status = "RECONNECTING"
+                connected = []
+                prices.clear()
+
+        time.sleep(delay)
+        delay = min(delay * 2, 300)
+
 
 @app.route("/")
 def home():
-    return jsonify({
-        "bot": "HJ GPT Trading",
-        "mode": "DEMO",
-        "status": status
-    })
+    with lock:
+        return jsonify({
+            "bot": "HJ GPT Trading",
+            "mode": "DEMO",
+            "status": status,
+            "error": last_error
+        })
+
 
 @app.route("/api/prices")
 def market_prices():
     with lock:
         now = time.time()
+
         fresh = {
             symbol: data
             for symbol, data in prices.items()
@@ -107,8 +170,10 @@ def market_prices():
         return jsonify({
             "status": status,
             "connected": connected,
-            "prices": fresh
+            "prices": fresh,
+            "error": last_error
         })
+
 
 threading.Thread(
     target=stream_market,
