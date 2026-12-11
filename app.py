@@ -2,6 +2,7 @@ import os
 import json
 import time
 import math
+import sqlite3
 import threading
 import requests
 from flask import Flask, jsonify
@@ -9,6 +10,7 @@ from flask import Flask, jsonify
 app = Flask(__name__)
 
 API_KEY = os.environ["OTCHARTS_API_KEY"].strip()
+DB = "/tmp/hj_market.sqlite3"
 
 SYMBOLS = [
     "EURUSD_otc",
@@ -18,71 +20,98 @@ SYMBOLS = [
     "USDCAD_otc"
 ]
 
-lock = threading.Lock()
-prices = {}
-connected = []
-status = "CONNECTING"
-last_error = None
-events_received = 0
+
+def database():
+    return sqlite3.connect(DB, timeout=10)
+
+
+def initialize():
+    with database() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS prices (
+                symbol TEXT PRIMARY KEY,
+                price REAL,
+                updated REAL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS state (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+
+
+def set_state(key, value):
+    with database() as db:
+        db.execute("""
+            INSERT OR REPLACE INTO state
+            VALUES (?, ?)
+        """, (key, str(value)))
 
 
 def process_event(event, payload):
-    global status, connected, last_error, events_received
-
     try:
         data = json.loads(payload)
     except ValueError:
-        print("Invalid JSON", flush=True)
         return
 
-    with lock:
-        events_received += 1
+    if not isinstance(data, dict):
+        return
 
-        if events_received <= 10:
-            print("SSE event:", event, flush=True)
-            print("Payload type:", type(data).__name__, flush=True)
+    with database() as db:
+        db.execute("""
+            INSERT INTO state VALUES ('events', '1')
+            ON CONFLICT(key) DO UPDATE SET
+            value = CAST(value AS INTEGER) + 1
+        """)
 
-            if isinstance(data, dict):
-                print("Data keys:", list(data.keys()), flush=True)
+    if event == "connected":
+        set_state("status", "CONNECTED")
+        set_state("error", "")
+        return
 
-        if not isinstance(data, dict):
+    if "price" not in data:
+        return
+
+    try:
+        symbol = str(data["symbol"]).upper()
+        symbol = symbol.replace("-", "_")
+        symbol = symbol.replace("/", "")
+
+        if symbol.endswith("_OTC"):
+            symbol = symbol[:-4] + "_otc"
+        elif symbol.endswith("OTC"):
+            symbol = symbol[:-3] + "_otc"
+        elif symbol + "_otc" in SYMBOLS:
+            symbol += "_otc"
+
+        price = float(data["price"])
+
+        if symbol not in SYMBOLS:
+            print("Unknown symbol:", symbol, flush=True)
             return
 
-        if event == "connected":
-            symbols = data.get("symbols", [])
-            connected = symbols if isinstance(symbols, list) else []
-            status = "CONNECTED"
-            last_error = None
+        if not math.isfinite(price) or price <= 0:
+            return
 
-        elif event == "tick" or "price" in data:
-            symbol = data.get("symbol")
+        with database() as db:
+            db.execute("""
+                INSERT OR REPLACE INTO prices
+                VALUES (?, ?, ?)
+            """, (symbol, price, time.time()))
 
-            try:
-                price = float(data["price"])
-            except (KeyError, ValueError, TypeError):
-                return
+        set_state("status", "CONNECTED")
+        set_state("error", "")
 
-            if symbol in SYMBOLS and math.isfinite(price) and price > 0:
-                prices[symbol] = {
-                    "price": price,
-                    "received_at": time.time()
-                }
-
-                status = "CONNECTED"
-                last_error = None
-
-                if symbol not in connected:
-                    connected.append(symbol)
+    except (ValueError, KeyError, TypeError):
+        return
 
 
 def stream_market():
-    global status, connected, last_error
-
-    delay = 10
-
     while True:
         try:
-            print("Connecting to OTCharts", flush=True)
+            set_state("status", "CONNECTING")
 
             with requests.get(
                 "https://otcharts.com/v1/stream",
@@ -100,85 +129,96 @@ def stream_market():
             ) as response:
 
                 response.raise_for_status()
-
-                with lock:
-                    status = "STREAM_OPEN"
-
-                print("HTTP:", response.status_code, flush=True)
+                set_state("status", "STREAM_OPEN")
 
                 event = ""
-                data_lines = []
+                lines = []
+                buffer = b""
 
-                for raw in response.iter_lines(chunk_size=1):
+                for chunk in response.iter_content(
+                    chunk_size=1
+                ):
+                    if not chunk:
+                        continue
 
-                    line = raw.decode(
+                    buffer += chunk
+
+                    if len(buffer) > 1048576:
+                        raise ValueError("Buffer limit")
+
+                    if chunk != b"\n":
+                        continue
+
+                    line = buffer.decode(
                         "utf-8", errors="replace"
-                    ).rstrip("\r")
+                    ).rstrip("\r\n")
+
+                    buffer = b""
 
                     if line.startswith("event:"):
                         event = line[6:].strip()
 
                     elif line.startswith("data:"):
-                        data_lines.append(line[5:].strip())
+                        lines.append(line[5:].strip())
 
                     elif line == "":
-                        if data_lines:
+                        if lines:
                             process_event(
                                 event,
-                                "\n".join(data_lines)
+                                "\n".join(lines)
                             )
-                            delay = 10
 
                         event = ""
-                        data_lines = []
+                        lines = []
 
                 raise ConnectionError("Stream closed")
 
         except Exception as e:
             error = type(e).__name__
-
-            if isinstance(e, requests.HTTPError):
-                if e.response is not None:
-                    error += " HTTP " + str(e.response.status_code)
-
-            print("OTCharts error:", error, flush=True)
-
-            with lock:
-                status = "RECONNECTING"
-                last_error = error
-                connected = []
-                prices.clear()
-
-        time.sleep(delay)
-        delay = min(delay * 2, 300)
+            set_state("status", "RECONNECTING")
+            set_state("error", error)
+            print("Stream error:", error, flush=True)
+            time.sleep(10)
 
 
 @app.route("/")
-def home():
-    return market_prices()
-
-
 @app.route("/api/prices")
 def market_prices():
-    with lock:
-        now = time.time()
+    with database() as db:
+        rows = db.execute(
+            "SELECT symbol, price, updated FROM prices"
+        ).fetchall()
 
-        fresh = {
-            symbol: data
-            for symbol, data in prices.items()
-            if now - data["received_at"] < 15
+        state = dict(db.execute(
+            "SELECT key, value FROM state"
+        ).fetchall())
+
+    now = time.time()
+
+    prices = {
+        symbol: {
+            "price": price,
+            "received_at": updated
         }
+        for symbol, price, updated in rows
+        if now - updated < 15
+    }
 
-        return jsonify({
-            "bot": "HJ GPT Trading",
-            "mode": "DEMO",
-            "status": status,
-            "connected": connected,
-            "prices": fresh,
-            "events_received": events_received,
-            "error": last_error
-        }), 200, {"Cache-Control": "no-store"}
+    return jsonify({
+        "bot": "HJ GPT Trading",
+        "version": "SQLITE-1",
+        "mode": "DEMO",
+        "status": state.get("status", "CONNECTING"),
+        "connected": list(prices.keys()),
+        "prices": prices,
+        "events_received": int(state.get("events", 0)),
+        "error": state.get("error") or None
+    }), 200, {
+        "Cache-Control": "no-store"
+    }
 
+
+initialize()
 
 threading.Thread(
     target=stream_market,
