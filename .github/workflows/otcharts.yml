@@ -1,0 +1,23 @@
+name: HJ GPT Trading API Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Connect to OTCharts
+        env:
+          API_KEY: ${{ secrets.OTCHARTS_API_KEY }}
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 30 \
+            -H "Authorization: Bearer $API_KEY" \
+            "https://otcharts.com/v1/candles?venue=otc&symbol=%23AAPL_otc&timeframe=1m&limit=5" \
+            -o /tmp/candles.json
+          python -m json.tool /tmp/candles.json > /dev/null
+          echo "OTCharts connection successful"
