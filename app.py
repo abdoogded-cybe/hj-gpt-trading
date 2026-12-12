@@ -1,21 +1,17 @@
-
 import os
 import json
 import time
 import math
-import sqlite3
 import threading
 import requests
 
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from contextlib import contextmanager
 from flask import Flask, jsonify
 
 app = Flask(__name__)
 
 API_KEY = os.environ["OTCHARTS_API_KEY"].strip()
-DB = "/tmp/hj_market_v3.sqlite3"
 
 SYMBOLS = [
     "EURUSD_otc",
@@ -25,67 +21,31 @@ SYMBOLS = [
     "USDCAD_otc"
 ]
 
-
-@contextmanager
-def database():
-    db = sqlite3.connect(DB, timeout=10)
-
-    try:
-        db.execute("PRAGMA busy_timeout=10000")
-        db.execute("PRAGMA synchronous=NORMAL")
-        yield db
-        db.commit()
-
-    except Exception:
-        db.rollback()
-        raise
-
-    finally:
-        db.close()
-
-
-def initialize():
-    with database() as db:
-        db.execute("PRAGMA journal_mode=WAL")
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS prices (
-                symbol TEXT PRIMARY KEY,
-                price REAL,
-                updated REAL
-            )
-        """)
-
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS state (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        db.execute("DELETE FROM prices")
-        db.execute("DELETE FROM state")
+LOCK = threading.Lock()
+PRICES = {}
+STATE = {
+    "status": "CONNECTING",
+    "error": "",
+    "retry_at": 0,
+    "events": 0
+}
 
 
 def update_state(status, error="", retry_at=0):
-    with database() as db:
-        db.executemany(
-            "INSERT OR REPLACE INTO state VALUES (?, ?)",
-            [
-                ("status", status),
-                ("error", error),
-                ("retry_at", str(retry_at))
-            ]
+    with LOCK:
+        STATE.update(
+            status=status,
+            error=error,
+            retry_at=retry_at
         )
 
         if status != "CONNECTED":
-            db.execute("DELETE FROM prices")
+            PRICES.clear()
 
 
 def process_event(event, payload):
     try:
         data = json.loads(payload)
-
     except ValueError:
         return
 
@@ -117,28 +77,21 @@ def process_event(event, payload):
         except (ValueError, KeyError, TypeError):
             symbol = None
 
-    with database() as db:
-        db.execute("""
-            INSERT INTO state VALUES ('events', '1')
-            ON CONFLICT(key) DO UPDATE SET
-            value = CAST(value AS INTEGER) + 1
-        """)
+    with LOCK:
+        STATE["events"] += 1
 
         if event == "connected" or symbol is not None:
-            db.executemany(
-                "INSERT OR REPLACE INTO state VALUES (?, ?)",
-                [
-                    ("status", "CONNECTED"),
-                    ("error", ""),
-                    ("retry_at", "0")
-                ]
+            STATE.update(
+                status="CONNECTED",
+                error="",
+                retry_at=0
             )
 
         if symbol is not None:
-            db.execute("""
-                INSERT OR REPLACE INTO prices
-                VALUES (?, ?, ?)
-            """, (symbol, price, time.time()))
+            PRICES[symbol] = {
+                "price": price,
+                "received_at": time.time()
+            }
 
 
 def retry_seconds(response, fallback):
@@ -146,7 +99,6 @@ def retry_seconds(response, fallback):
 
     try:
         return max(120, int(value))
-
     except ValueError:
         pass
 
@@ -282,15 +234,11 @@ def stream_market():
 
             print("OTCharts error:", error, flush=True)
 
-            try:
-                update_state(
-                    "RECONNECTING",
-                    error,
-                    time.time() + delay
-                )
-
-            except sqlite3.Error:
-                print("Database unavailable", flush=True)
+            update_state(
+                "RECONNECTING",
+                error,
+                time.time() + delay
+            )
 
             time.sleep(delay)
             delay = min(delay * 2, 300)
@@ -299,63 +247,44 @@ def stream_market():
 @app.route("/")
 @app.route("/api/prices")
 def market_prices():
-    try:
-        with database() as db:
-            db.execute("BEGIN")
 
-            rows = db.execute(
-                "SELECT symbol, price, updated FROM prices"
-            ).fetchall()
-
-            state = dict(db.execute(
-                "SELECT key, value FROM state"
-            ).fetchall())
-
-        now = time.time()
-
-        prices = {
-            symbol: {
-                "price": price,
-                "received_at": updated
-            }
-            for symbol, price, updated in rows
-            if now - updated < 15
+    with LOCK:
+        state = dict(STATE)
+        snapshot = {
+            symbol: dict(value)
+            for symbol, value in PRICES.items()
         }
 
-        status = state.get("status", "CONNECTING")
+    now = time.time()
 
-        if status == "CONNECTED" and not prices:
-            status = "WAITING_FOR_TICKS"
+    prices = {
+        symbol: value
+        for symbol, value in snapshot.items()
+        if 0 <= now - value["received_at"] < 15
+    }
 
-        retry_at = float(state.get("retry_at", 0))
+    status = state.get("status", "CONNECTING")
 
-        return jsonify({
-            "bot": "HJ GPT Trading",
-            "version": "STREAM-FIX-3",
-            "mode": "DEMO",
-            "status": status,
-            "connected": list(prices.keys()),
-            "prices": prices,
-            "events_received": int(state.get("events", 0)),
-            "error": state.get("error") or None,
-            "retry_in_seconds": max(
-                0, math.ceil(retry_at - now)
-            )
-        }), 200, {
-            "Cache-Control": "no-store"
-        }
+    if status == "CONNECTED" and not prices:
+        status = "WAITING_FOR_TICKS"
 
-    except sqlite3.Error:
-        return jsonify({
-            "bot": "HJ GPT Trading",
-            "version": "STREAM-FIX-3",
-            "status": "DATABASE_UNAVAILABLE",
-            "prices": {},
-            "error": "Database temporarily unavailable"
-        }), 503
+    return jsonify({
+        "bot": "HJ GPT Trading",
+        "version": "MEMORY-FIX-1",
+        "mode": "DEMO",
+        "status": status,
+        "connected": list(prices.keys()),
+        "prices": prices,
+        "events_received": state["events"],
+        "error": state["error"] or None,
+        "retry_in_seconds": max(
+            0,
+            math.ceil(state["retry_at"] - now)
+        )
+    }), 200, {
+        "Cache-Control": "no-store"
+    }
 
-
-initialize()
 
 threading.Thread(
     target=stream_market,
