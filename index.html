@@ -1,78 +1,98 @@
-
-<!DOCTYPE html>
+ <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HJ GPT Trading V3</title>
+<title>HJ GPT Trading</title>
+
 <style>
 *{box-sizing:border-box}
 body{
-margin:0;padding:20px;
-background:#060c17;color:white;
-font-family:Arial,sans-serif;
+margin:0;
+padding:20px;
+background:#060c17;
+color:white;
+font-family:Arial,sans-serif
 }
 main{max-width:550px;margin:auto}
 h1{
-color:#38bdf8;text-align:center;
-text-shadow:0 0 20px #0284c7;
+color:#38bdf8;
+text-align:center;
+text-shadow:0 0 20px #0284c7
 }
 .sub{
-text-align:center;color:#94a3b8;
-font-size:12px;letter-spacing:2px;
+text-align:center;
+color:#94a3b8;
+font-size:12px;
+letter-spacing:2px
 }
 .panel{
 background:#111e30;
 border:1px solid #284669;
 border-radius:20px;
-padding:20px;margin-top:20px;
+padding:20px;
+margin-top:20px
 }
 label{
-display:block;color:#a7bfd5;
-margin-bottom:8px;
+display:block;
+color:#a7bfd5;
+margin-bottom:8px
 }
 select,button{
-width:100%;padding:15px;
+width:100%;
+padding:15px;
 border-radius:12px;
-font-size:16px;margin-bottom:15px;
+font-size:16px;
+margin-bottom:15px
 }
 select{
-background:#081323;color:white;
-border:1px solid #34516e;
+background:#081323;
+color:white;
+border:1px solid #34516e
 }
 button{
 background:linear-gradient(90deg,#2563eb,#0ea5e9);
-border:0;color:white;font-weight:bold;
+border:0;
+color:white;
+font-weight:bold
 }
 button:disabled{opacity:.5}
 #signal{
-font-size:38px;font-weight:bold;
-text-align:center;padding:20px 0;
-color:#38bdf8;
+font-size:38px;
+font-weight:bold;
+text-align:center;
+padding:20px 0;
+color:#38bdf8
 }
 #timer{
-font-size:40px;text-align:center;
-font-weight:bold;padding:10px;
+font-size:40px;
+text-align:center;
+font-weight:bold;
+padding:10px
 }
-#details{
-text-align:center;color:#a7bfd5;
-white-space:pre-line;line-height:1.7;
-overflow-wrap:anywhere;
+#details,#connection,#price{
+text-align:center;
+line-height:1.7;
+color:#a7bfd5;
+white-space:pre-line
 }
 .grid{
 display:grid;
 grid-template-columns:repeat(3,1fr);
-gap:8px;
+gap:8px
 }
 .tile{
 background:#081323;
 padding:12px 5px;
-border-radius:12px;text-align:center;
-font-size:12px;color:#94a3b8;
+border-radius:12px;
+text-align:center;
+font-size:12px;
+color:#94a3b8
 }
 .tile strong{
-display:block;font-size:23px;
-margin-top:10px;
+display:block;
+font-size:23px;
+margin-top:10px
 }
 .green{color:#22c55e}
 .red{color:#ef4444}
@@ -80,67 +100,59 @@ margin-top:10px;
 .record{
 padding:12px 0;
 border-bottom:1px solid #284669;
-font-size:13px;
-line-height:1.6;
+font-size:13px
 }
 footer{
-text-align:center;color:#94a3b8;
-font-size:11px;line-height:1.7;
-padding:25px 0;
+text-align:center;
+color:#94a3b8;
+font-size:11px;
+line-height:1.7;
+padding:25px 0
 }
 </style>
 </head>
+
 <body>
 <main>
 
 <h1>HJ GPT TRADING</h1>
-<p class="sub">SMART SIGNAL SYSTEM V3.0</p>
-<p style="text-align:center;color:#22c55e">
-● DEMO TEST MODE
-</p>
+<p class="sub">LIVE OTC SIGNAL ENGINE</p>
+<p id="connection">CONNECTING...</p>
 
 <div class="panel">
 
 <label>Select Asset</label>
+
 <select id="asset">
-<option value="BTCUSDT">BTC/USDT</option>
-<option value="ETHUSDT">ETH/USDT</option>
-<option value="SOLUSDT">SOL/USDT</option>
-<option value="XRPUSDT">XRP/USDT</option>
-<option value="BNBUSDT">BNB/USDT</option>
-<option value="ADAUSDT">ADA/USDT</option>
-<option value="DOGEUSDT">DOGE/USDT</option>
+<option value="EURUSD_otc">EUR/USD OTC</option>
+<option value="GBPUSD_otc">GBP/USD OTC</option>
+<option value="USDJPY_otc">USD/JPY OTC</option>
+<option value="AUDUSD_otc">AUD/USD OTC</option>
+<option value="USDCAD_otc">USD/CAD OTC</option>
 </select>
 
-<label>Analysis Timeframe</label>
-<select id="frame">
-<option value="1m">1 Minute</option>
-<option value="3m">3 Minutes</option>
-<option value="5m">5 Minutes</option>
-<option value="15m">15 Minutes</option>
-</select>
+<p id="price">Price: —</p>
 
-<label>Demo Test Duration</label>
+<label>Signal Duration</label>
+
 <select id="duration">
-<option value="15">15 Seconds</option>
-<option value="30">30 Seconds</option>
-<option value="60" selected>1 Minute</option>
+<option value="60">1 Minute</option>
 <option value="180">3 Minutes</option>
 <option value="300">5 Minutes</option>
 </select>
 
-<button id="btn" onclick="analyze()">
+<button id="btn" disabled>
 ⚡ GENERATE SIGNAL
 </button>
 
-<div id="signal">READY</div>
+<div id="signal">WAIT</div>
 <div id="timer">00:00</div>
-<div id="details">Ready for demo analysis</div>
+<div id="details">Collecting market data...</div>
 
 </div>
 
 <div class="panel">
-<h3>Performance Statistics</h3>
+<h3>Signal Performance</h3>
 
 <div class="grid">
 <div class="tile">
@@ -155,150 +167,197 @@ INCORRECT
 
 <div class="tile">
 ACCURACY
-<strong id="rate" class="blue">—</strong>
+<strong id="accuracy" class="blue">—</strong>
 </div>
 </div>
-
-<p id="summary" class="sub"></p>
 </div>
 
 <div class="panel">
 <h3>Signal History</h3>
 <div id="history"></div>
-<button onclick="resetStats()" id="reset">
-RESET STATISTICS
-</button>
+<button id="reset">RESET STATISTICS</button>
 </div>
 
 <footer>
-HJ GPT TRADING V3.0<br>
-Source: Binance Spot Market<br>
-Technical indicator experiment.<br>
-Demo only. No real trades.<br>
-Keep the app open during tests.
+HJ GPT TRADING<br>
+OTCharts Market Data<br>
+Experimental signals — no automatic trades.<br>
+Keep this page open while collecting data.
 </footer>
+
 </main>
 
 <script>
 
 const $=id=>document.getElementById(id);
-const base="https://data-api.binance.vision";
+
+const pairs=[
+"EURUSD_otc",
+"GBPUSD_otc",
+"USDJPY_otc",
+"AUDUSD_otc",
+"USDCAD_otc"
+];
+
+const states=Object.fromEntries(
+pairs.map(p=>[p,{
+price:null,
+last:0,
+bar:null,
+bars:[]
+}])
+);
+
 let history=[];
-let running=false;
-let timer=null;
+let connected=false;
+let trade=null;
 
 try{
 history=JSON.parse(
-localStorage.getItem("hj_history_v3")||"[]"
+localStorage.getItem("hj_otc_history")||"[]"
 );
 if(!Array.isArray(history))history=[];
 }catch(e){history=[]}
 
-function save(){
-try{
-localStorage.setItem(
-"hj_history_v3",JSON.stringify(history)
-);
-}catch(e){
-$("details").textContent+=
-"\nLocal storage unavailable.";
-}
-}
-
-function stats(){
-let w=history.filter(x=>x.result==="CORRECT").length;
-let l=history.filter(x=>x.result==="INCORRECT").length;
-let t=history.filter(x=>x.result==="TIE").length;
-let invalid=history.filter(x=>x.result==="INVALID").length;
-
-$("wins").textContent=w;
-$("losses").textContent=l;
-$("rate").textContent=
-w+l?((w/(w+l))*100).toFixed(1)+"%":"—";
-
-$("summary").textContent=
-"Scored: "+(w+l)+" | Ties: "+t+
-" | Invalid: "+invalid;
-
-$("history").replaceChildren();
-
-history.slice(0,30).forEach(x=>{
-let div=document.createElement("div");
-div.className="record";
-div.style.color=
-x.result==="CORRECT"?"#22c55e":
-x.result==="INCORRECT"?"#ef4444":"#94a3b8";
-
-div.textContent=
-x.asset+" | "+x.direction+" | "+
-x.duration+"s | "+x.result+
-" | "+x.date;
-
-$("history").appendChild(div);
-});
-
-if(!history.length){
-$("history").textContent="No completed tests yet.";
-}
-}
-
-function resetStats(){
-if(running)return;
-if(confirm("Delete all demo statistics?")){
-history=[];
-save();
-stats();
-}
-}
-
 function ema(a,n){
-let v=a[0],k=2/(n+1);
-return a.map(x=>v=x*k+v*(1-k));
+let v=a[0];
+return a.map(x=>v+=
+(x-v)*2/(n+1)
+);
 }
 
 function rsi(a,n=14){
 let g=0,l=0;
+
 for(let i=1;i<=n;i++){
 let d=a[i]-a[i-1];
 g+=Math.max(d,0);
 l+=Math.max(-d,0);
 }
-g/=n;l/=n;
+
+g/=n;
+l/=n;
 
 for(let i=n+1;i<a.length;i++){
 let d=a[i]-a[i-1];
 g=(g*(n-1)+Math.max(d,0))/n;
 l=(l*(n-1)+Math.max(-d,0))/n;
 }
-return l===0?(g===0?50:100):
+
+return l===0?
+(g===0?50:100):
 100-100/(1+g/l);
 }
 
-async function request(path){
-let controller=new AbortController();
-let timeout=setTimeout(
-()=>controller.abort(),5000
-);
-try{
-let r=await fetch(base+path,{
-cache:"no-store",
-signal:controller.signal
-});
-if(!r.ok)throw Error("Data unavailable");
-return await r.json();
-}finally{
-clearTimeout(timeout);
-}
+function analyze(a){
+
+if(a.length<60)return "WAIT";
+
+let fast=ema(a,9).at(-1);
+let slow=ema(a,21).at(-1);
+let trend=ema(a,50).at(-1);
+
+let e12=ema(a,12);
+let e26=ema(a,26);
+let m=e12.map((x,i)=>x-e26[i]);
+let ms=ema(m,9).at(-1);
+let r=rsi(a);
+
+if(
+fast>slow&&
+slow>trend&&
+m.at(-1)>ms&&
+r>50&&r<70
+)return "BUY";
+
+if(
+fast<slow&&
+slow<trend&&
+m.at(-1)<ms&&
+r<50&&r>30
+)return "SELL";
+
+return "WAIT";
 }
 
-async function price(asset){
-let data=await request(
-"/api/v3/ticker/price?symbol="+asset
-);
-let p=Number(data.price);
-if(!Number.isFinite(p)||p<=0)
-throw Error("Invalid price");
-return p;
+function invalidate(s){
+s.price=null;
+s.last=0;
+s.bar=null;
+s.bars=[];
+}
+
+function ingest(s,x){
+
+let now=Date.now()/1000;
+
+if(
+!x||
+!Number.isFinite(x.price)||
+x.price<=0||
+!Number.isFinite(x.received_at)||
+now-x.received_at>15||
+x.received_at-now>5
+){
+invalidate(s);
+return;
+}
+
+let t=x.received_at;
+
+if(t===s.last)return;
+
+if(
+t<s.last||
+(s.last&&t-s.last>15)
+)invalidate(s);
+
+s.price=x.price;
+s.last=t;
+
+let minute=Math.floor(t/60);
+
+if(!s.bar){
+s.bar={
+minute,
+close:x.price,
+first:t,
+last:t
+};
+return;
+}
+
+if(minute===s.bar.minute){
+s.bar.close=x.price;
+s.bar.last=t;
+return;
+}
+
+let b=s.bar;
+
+if(
+minute===b.minute+1&&
+b.first-b.minute*60<=10&&
+(b.minute+1)*60-b.last<=10
+){
+s.bars.push(b.close);
+s.bars=s.bars.slice(-150);
+}else{
+s.bars=[];
+}
+
+s.bar={
+minute,
+close:x.price,
+first:t,
+last:t
+};
+}
+
+function fresh(s){
+return connected&&
+s.price!==null&&
+Date.now()/1000-s.last<=15;
 }
 
 function display(text,color){
@@ -306,91 +365,201 @@ $("signal").textContent=text;
 $("signal").style.color=color;
 }
 
-function lock(value){
-running=value;
-["btn","asset","frame","duration","reset"]
-.forEach(id=>$(id).disabled=value);
+function stats(){
+
+let w=history.filter(
+x=>x.result==="CORRECT"
+).length;
+
+let l=history.filter(
+x=>x.result==="INCORRECT"
+).length;
+
+$("wins").textContent=w;
+$("losses").textContent=l;
+
+$("accuracy").textContent=w+l?
+(100*w/(w+l)).toFixed(1)+"%":"—";
+
+$("history").replaceChildren();
+
+history.slice(0,30).forEach(x=>{
+
+let div=document.createElement("div");
+div.className="record";
+
+div.textContent=[
+x.asset,x.direction,
+x.result,x.date
+].join(" | ");
+
+$("history").appendChild(div);
+});
 }
 
-async function analyze(){
+function render(){
 
-if(running)return;
+let s=states[$("asset").value];
 
-let asset=$("asset").value;
-let frame=$("frame").value;
-let duration=Number($("duration").value);
+$("price").textContent=
+"Price: "+(fresh(s)?s.price:"—");
 
-lock(true);
-display("ANALYZING","#38bdf8");
-$("details").textContent="Connecting to market...";
-$("timer").textContent="00:00";
+$("btn").disabled=
+!fresh(s)||s.bars.length<60||!!trade;
+
+$("asset").disabled=!!trade;
+$("duration").disabled=!!trade;
+$("reset").disabled=!!trade;
+
+if(!trade){
+$("details").textContent=
+"Closed sample candles: "+
+s.bars.length+"/60 minimum";
+}
+}
+
+async function poll(){
+
+let controller=new AbortController();
+
+let timeout=setTimeout(
+()=>controller.abort(),10000
+);
 
 try{
 
-let data=await request(
-"/api/v3/klines?symbol="+asset+
-"&interval="+frame+"&limit=150"
-);
+let r=await fetch("/api/prices",{
+cache:"no-store",
+signal:controller.signal
+});
 
-if(!Array.isArray(data))
-throw Error("Invalid candles");
+if(!r.ok)throw Error();
 
-let closed=data.filter(x=>x[6]<Date.now());
-let a=closed.map(x=>Number(x[4]));
+let d=await r.json();
 
-if(a.length<60||
-a.some(x=>!Number.isFinite(x)))
-throw Error("Insufficient data");
+if(d.status!=="CONNECTED")
+throw Error();
 
-if(Date.now()-closed.at(-1)[6]>
-parseInt(frame)*120000)
-throw Error("Stale market data");
+connected=true;
 
-let e12=ema(a,12);
-let e26=ema(a,26);
-let macd=e12.map((x,i)=>x-e26[i]);
-let ms=ema(macd,9);
+for(let p of pairs)
+ingest(states[p],d.prices?.[p]);
 
-let fast=ema(a,9).at(-1);
-let slow=ema(a,21).at(-1);
-let r=rsi(a);
-let m=macd.at(-1);
-let s=ms.at(-1);
+$("connection").textContent=
+"● CONNECTED";
 
-let direction="WAIT";
+$("connection").style.color="#22c55e";
 
-if(fast>slow&&m>s&&r>50&&r<70)
-direction="BUY";
+}catch(e){
 
-if(fast<slow&&m<s&&r<50&&r>30)
-direction="SELL";
+connected=false;
+
+for(let p of pairs)
+invalidate(states[p]);
+
+$("connection").textContent=
+"OFFLINE / WAIT";
+
+$("connection").style.color="#ef4444";
+
+if(trade)finish("INVALID");
+
+}finally{
+
+clearTimeout(timeout);
+render();
+setTimeout(poll,5000);
+
+}
+}
+
+function generate(){
+
+if(trade)return;
+
+let asset=$("asset").value;
+let s=states[asset];
+
+if(!fresh(s)||s.bars.length<60)
+return;
+
+let direction=analyze(s.bars);
 
 if(direction==="WAIT"){
 display("WAIT","#facc15");
-$("details").textContent=
-"No qualifying signal.";
-lock(false);
 return;
 }
 
-let entry=await price(asset);
-let deadline=Date.now()+duration*1000;
+let duration=Number($("duration").value);
+
+trade={
+asset,
+direction,
+entry:s.price,
+deadline:Date.now()+duration*1000
+};
 
 display(
-"DEMO "+direction,
-direction==="BUY"?"#22c55e":"#ef4444"
+direction,
+direction==="BUY"?
+"#22c55e":"#ef4444"
 );
 
 $("details").textContent=
-asset+" | "+frame+
-"\nEntry: "+entry+
-"\nRSI: "+r.toFixed(2)+
-"\nExperimental test in progress";
+"Entry: "+trade.entry+
+"\nExperimental signal";
 
-function tick(){
+render();
+}
+
+function finish(result){
+
+if(!trade)return;
+
+history.unshift({
+asset:trade.asset,
+direction:trade.direction,
+result,
+date:new Date().toLocaleString()
+});
+
+history=history.slice(0,1000);
+
+try{
+localStorage.setItem(
+"hj_otc_history",
+JSON.stringify(history)
+);
+}catch(e){}
+
+trade=null;
+
+display(result,
+result==="CORRECT"?"#22c55e":
+result==="INCORRECT"?"#ef4444":
+"#facc15"
+);
+
+stats();
+render();
+}
+
+setInterval(()=>{
+
+if(!trade)return;
+
+let s=states[trade.asset];
+
+if(!fresh(s)){
+finish("INVALID");
+return;
+}
 
 let remaining=Math.max(
-0,Math.ceil((deadline-Date.now())/1000)
+0,
+Math.ceil(
+(trade.deadline-Date.now())/1000
+)
 );
 
 $("timer").textContent=
@@ -399,79 +568,52 @@ String(Math.floor(remaining/60))
 String(remaining%60).padStart(2,"0");
 
 if(remaining===0){
-clearInterval(timer);
-timer=null;
-finish();
+
+if(
+Date.now()-trade.deadline>2000||
+Math.abs(
+s.last*1000-trade.deadline
+)>5000
+){
+finish("INVALID");
+return;
 }
 
+if(s.price===trade.entry){
+finish("TIE");
+return;
 }
 
-async function finish(){
+let correct=trade.direction==="BUY"?
+s.price>trade.entry:
+s.price<trade.entry;
 
-let result="INVALID";
-let exit=null;
+finish(correct?"CORRECT":"INCORRECT");
 
+}
+
+},250);
+
+$("btn").onclick=generate;
+$("asset").onchange=render;
+
+$("reset").onclick=()=>{
+
+if(trade)return;
+
+if(confirm("Reset signal history?")){
+history=[];
 try{
-if(Date.now()-deadline>2000)
-throw Error("Test interrupted");
-
-exit=await price(asset);
-
-if(Date.now()-deadline>2000)
-throw Error("Delayed price response");
-
-if(exit===entry){
-result="TIE";
-}else{
-let correct=direction==="BUY"?
-exit>entry:exit<entry;
-
-result=correct?"CORRECT":"INCORRECT";
-}
-
-}catch(e){
-result="INVALID";
-}
-
-display(
-result,
-result==="CORRECT"?"#22c55e":
-result==="INCORRECT"?"#ef4444":
-"#facc15"
-);
-
-$("details").textContent=
-asset+"\nEntry: "+entry+
-"\nExit: "+(exit===null?"Unavailable":exit)+
-"\nDemo result: "+result;
-
-history.unshift({
-asset,direction,duration,frame,
-entry,exit,result,
-date:new Date().toLocaleString()
-});
-
-save();
+localStorage.removeItem("hj_otc_history");
+}catch(e){}
 stats();
-lock(false);
-
 }
 
-timer=setInterval(tick,250);
-tick();
-
-}catch(e){
-
-display("OFFLINE","#facc15");
-$("details").textContent=
-"Market data unavailable. No signal generated.";
-lock(false);
-
-}
-
-}
+};
 
 stats();
+render();
+poll();
 
 </script>
 </body>
