@@ -209,3 +209,58 @@ def get_ticks():
         }
 
     return jsonify(result)
+def build_short_candles(records, tf):
+    candles = {}
+    now = time.time()
+
+    for tick in records:
+        stamp = int(tick['time'] // tf) * tf
+        price = tick['price']
+
+        if stamp not in candles:
+            candles[stamp] = {
+                'time': stamp,
+                'open': price,
+                'high': price,
+                'low': price,
+                'close': price,
+                'ticks': 1
+            }
+        else:
+            c = candles[stamp]
+            c['high'] = max(c['high'], price)
+            c['low'] = min(c['low'], price)
+            c['close'] = price
+            c['ticks'] += 1
+
+    return [
+        c for stamp, c in sorted(candles.items())
+        if stamp + tf <= now
+        and c['ticks'] >= 2
+    ][-150:]
+
+
+@app.route('/api/short-candles')
+def short_candles():
+    ensure_started()
+
+    with lock:
+        snapshots = {
+            s: list(tick_history[s])
+            for s in SYMBOLS
+        }
+
+    result = {}
+
+    for symbol, records in snapshots.items():
+        result[symbol] = {}
+
+        for tf in (5, 15, 30, 60):
+            candles = build_short_candles(records, tf)
+
+            result[symbol][str(tf)] = {
+                'count': len(candles),
+                'candles': candles
+            }
+
+    return jsonify(result)
