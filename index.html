@@ -33,7 +33,7 @@ footer{padding:25px 0}
 <main>
 
 <h1>HJ GPT TRADING</h1>
-<p class="sub">LIVE OTC SIGNAL ENGINE</p>
+<p class="sub">FAST OTC SCAN ENGINE V4</p>
 <p id="connection">CONNECTING...</p>
 
 <div class="panel">
@@ -58,12 +58,12 @@ footer{padding:25px 0}
 </select>
 
 <button id="btn" disabled>
-⚡ GENERATE SIGNAL
+⚡ QUICK SCAN
 </button>
 
 <div id="signal">WAIT</div>
 <div id="timer">00:00</div>
-<div id="details">Collecting market data...</div>
+<div id="details">Loading historical candles...</div>
 </div>
 
 <div class="panel">
@@ -74,12 +74,10 @@ footer{padding:25px 0}
 CORRECT
 <strong id="wins" class="green">0</strong>
 </div>
-
 <div class="tile">
 INCORRECT
 <strong id="losses" class="red">0</strong>
 </div>
-
 <div class="tile">
 ACCURACY
 <strong id="accuracy" class="blue">—</strong>
@@ -96,8 +94,8 @@ ACCURACY
 <footer>
 HJ GPT TRADING<br>
 OTCharts Market Data<br>
-Experimental signals — no automatic trades.<br>
-Keep this page open while collecting data.
+FAST SCAN V4<br>
+Experimental signals — no automatic trades.
 </footer>
 
 </main>
@@ -118,8 +116,9 @@ const states=Object.fromEntries(
 pairs.map(p=>[p,{
 price:null,
 last:0,
-bar:null,
-bars:[]
+bars:[],
+historyStatus:'PENDING',
+minute:-1
 }])
 );
 
@@ -175,68 +174,26 @@ let m=ema(a,12).map((x,i)=>x-e[i]);
 let ms=ema(m,9).at(-1);
 let r=rsi(a);
 
-if(
-f>s&&s>t&&
-m.at(-1)>ms&&
-r>50&&r<70
-)return 'BUY';
+if(f>s&&s>t&&m.at(-1)>ms&&r>50&&r<70)
+return 'BUY';
 
-if(
-f<s&&s<t&&
-m.at(-1)<ms&&
-r<50&&r>30
-)return 'SELL';
+if(f<s&&s<t&&m.at(-1)<ms&&r<50&&r>30)
+return 'SELL';
 
 return 'WAIT';
 }
 
-function ingest(s,x,now=Date.now()/1000){
-
-if(
-!x||
-!Number.isFinite(x.price)||
-x.price<=0||
-!Number.isFinite(x.received_at)||
-now-x.received_at>30||
-x.received_at-now>5
-)return;
-
-let t=x.received_at;
-
-if(t<=s.last)return;
-
-s.price=x.price;
-s.last=t;
-
-let minute=Math.floor(t/60);
-
-if(s.bar&&minute===s.bar.minute){
-s.bar.close=x.price;
-return;
-}
-
-if(s.bar){
-
-if(minute===s.bar.minute+1){
-s.bars.push(s.bar.close);
-s.bars=s.bars.slice(-150);
-}else{
-s.bars=[];
-}
-
-}
-
-s.bar={
-minute,
-close:x.price
-};
-
-}
-
 function fresh(s){
+let age=Date.now()/1000-s.last;
 return connected&&
-s.price!==null&&
-Date.now()/1000-s.last<=30;
+Number.isFinite(s.price)&&
+s.price>0&&age>=-5&&age<=15;
+}
+
+function ready(s){
+return fresh(s)&&
+s.bars.length>=60&&
+s.minute===Math.floor(Date.now()/60000);
 }
 
 function display(t,c){
@@ -268,10 +225,7 @@ let d=document.createElement('div');
 d.className='record';
 
 d.textContent=[
-x.asset,
-x.direction,
-x.result,
-x.date
+x.asset,x.direction,x.result,x.date
 ].join(' | ');
 
 $('history').appendChild(d);
@@ -287,8 +241,7 @@ let s=states[$('asset').value];
 $('price').textContent=
 'Price: '+(fresh(s)?s.price:'—');
 
-$('btn').disabled=
-!fresh(s)||s.bars.length<60||!!trade;
+$('btn').disabled=!ready(s)||!!trade;
 
 $('asset').disabled=
 $('duration').disabled=
@@ -297,11 +250,11 @@ $('reset').disabled=!!trade;
 if(!trade){
 
 $('details').textContent=
-'Closed sample candles: '+
-s.bars.length+'/60 minimum\n'+
-(fresh(s)?
-'Data received':
-'Waiting for fresh prices');
+'Historical candles: '+s.bars.length+'/150\n'+
+(ready(s)?
+'READY — Quick Scan Available':
+'History: '+s.historyStatus+
+'\nWaiting for valid market data');
 
 }
 
@@ -317,28 +270,57 @@ let timeout=setTimeout(
 
 try{
 
+let requestedMinute=Math.floor(Date.now()/60000);
+
 let r=await fetch('/api/prices',{
 cache:'no-store',
 signal:c.signal
 });
 
-if(!r.ok)
-throw Error('HTTP '+r.status);
+if(!r.ok)throw Error('HTTP '+r.status);
 
 let d=await r.json();
 
-if(d.status!=='CONNECTED')
-throw Error(d.status);
+if(d.version!=='FAST-SCAN-4')
+throw Error('Server update required');
 
-connected=true;
+connected=d.status==='CONNECTED';
 
-for(let p of pairs)
-ingest(states[p],d.prices?.[p]);
+for(let p of pairs){
+
+let s=states[p];
+let x=d.prices?.[p];
+let candles=d.candles?.[p];
+
+s.bars=
+Array.isArray(candles)&&
+candles.every(v=>Number.isFinite(v)&&v>0)?
+candles.slice(-150):[];
+
+s.minute=requestedMinute;
+
+s.historyStatus=
+d.history_status?.[p]||'PENDING';
+
+if(x&&Number.isFinite(x.price)&&
+Number.isFinite(x.received_at)){
+
+s.price=x.price;
+s.last=x.received_at;
+
+}else{
+
+s.price=null;
+s.last=0;
+
+}
+
+}
 
 let ok=fresh(states[$('asset').value]);
 
 $('connection').textContent=
-ok?'● CONNECTED':'CONNECTED / STALE DATA';
+ok?'● CONNECTED':d.status;
 
 $('connection').style.color=
 ok?'#22c55e':'#facc15';
@@ -361,7 +343,7 @@ if(trade)finish('INVALID');
 
 clearTimeout(timeout);
 render();
-setTimeout(poll,5000);
+setTimeout(poll,3000);
 
 }
 
@@ -374,8 +356,7 @@ if(trade)return;
 let asset=$('asset').value;
 let s=states[asset];
 
-if(!fresh(s)||s.bars.length<60)
-return;
+if(!ready(s))return;
 
 let direction=analyze(s.bars);
 
@@ -394,13 +375,13 @@ Number($('duration').value)*1000
 
 display(
 direction,
-direction==='BUY'?
-'#22c55e':'#ef4444'
+direction==='BUY'?'#22c55e':'#ef4444'
 );
 
 $('details').textContent=
 'Entry: '+trade.entry+
-'\nExperimental signal';
+'\nHistorical candles: '+s.bars.length+
+'\nEMA + RSI + MACD';
 
 render();
 
@@ -463,19 +444,16 @@ Math.ceil(
 $('timer').textContent=
 String(Math.floor(remaining/60))
 .padStart(2,'0')+':'+
-String(remaining%60)
-.padStart(2,'0');
+String(remaining%60).padStart(2,'0');
 
 if(!remaining){
 
-if(
-Date.now()-trade.deadline>2000||
-Math.abs(
-s.last*1000-trade.deadline
-)>5000
-){
+if(Date.now()-trade.deadline>2000||
+Math.abs(s.last*1000-trade.deadline)>5000){
+
 finish('INVALID');
 return;
+
 }
 
 finish(
@@ -491,7 +469,11 @@ s.price<trade.entry)?
 }
 
 $('btn').onclick=generate;
-$('asset').onchange=render;
+
+$('asset').onchange=()=>{
+display('WAIT','#38bdf8');
+render();
+};
 
 $('reset').onclick=()=>{
 
