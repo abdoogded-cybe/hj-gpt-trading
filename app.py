@@ -264,3 +264,66 @@ def short_candles():
             }
 
     return jsonify(result)
+# V6 experimental analysis engine
+V6_FRAMES = {15: (5, 15), 60: (15, 30), 180: (30, 60), 300: (60, 120)}
+
+def v6_bars(records, tf, now):
+    groups = {}
+    for tick in records:
+        t, p = tick['time'], tick['price']
+        if not math.isfinite(t) or not math.isfinite(p) or p <= 0:
+            continue
+        start = int(t // tf) * tf
+        if start + tf <= now:
+            groups.setdefault(start, []).append((t, p))
+    result = []
+    start = int(now // tf) * tf - tf
+    for _ in range(60):
+        g = groups.get(start, [])
+        if len(g) < 2 or g[0][0] - start > 2 or start + tf - g[-1][0] > 2 or any(b[0]-a[0] > 2 for a,b in zip(g,g[1:])):
+            break
+        p = [x[1] for x in g]
+        result.append((p[0], max(p), min(p), p[-1]))
+        start -= tf
+    return result[::-1]
+
+def v6_ema(values, n):
+    x = values[0]
+    for p in values[1:]:
+        x += 2/(n+1)*(p-x)
+    return x
+
+def v6_votes(bars):
+    c = [b[3] for b in bars]
+    def sign(x): return int(x > 0) - int(x < 0)
+    trend = sign(v6_ema(c, 5)-v6_ema(c, 12))
+    momentum = sign(c[-1]-c[-4])
+    o,h,l,p = bars[-1]
+    action = sign(p-o) if h>l and abs(p-o)/(h-l)>=0.6 else 0
+    breakout = 1 if p>max(b[1] for b in bars[-6:-1]) else -1 if p<min(b[2] for b in bars[-6:-1]) else 0
+    return {'trend':trend,'momentum':momentum,'price_action':action,'breakout':breakout}
+
+def v6_analyze(records, duration, now):
+    frames = V6_FRAMES[duration]
+    bars = [v6_bars(records, tf, now) for tf in frames]
+    base = {'duration':duration,'frames':frames,'counts':[len(b) for b in bars], 'direction':'WAIT','elite_candidate':False,'mode':'DEMO'}
+    if not records or not 0 <= now-records[-1]['time'] <= 2 or min(map(len,bars))<15:
+        return {**base,'reason':'Insufficient fresh, contiguous candles'}
+    a,b = map(v6_votes,bars)
+    votes = list(a.values())+list(b.values())
+    buy,sell = votes.count(1),votes.count(-1)
+    direction = 'BUY' if buy>=6 and sell==0 else 'SELL' if sell>=6 and buy==0 else 'WAIT'
+    # Agreement is a rule score, not a probability.
+    return {**base,'direction':direction,'buy':buy,'sell':sell,'score':round(100*max(buy,sell)/8), 'votes':{str(frames[0]):a,str(frames[1]):b},'elite_candidate':direction!='WAIT' and max(buy,sell)==8,'reason':'Experimental rule agreement'}
+
+@app.route('/api/v6/scan/<symbol>/<int:duration>')
+def v6_scan(symbol, duration):
+    if symbol not in SYMBOLS or duration not in V6_FRAMES:
+        return jsonify({'error':'Unsupported symbol or duration'}),400
+    ensure_started()
+    with lock:
+        records = list(tick_history[symbol])
+        connected_now = state == 'CONNECTED'
+    if not connected_now:
+        return jsonify({'direction':'WAIT','elite_candidate':False,'reason':'Disconnected','mode':'DEMO'})
+    return jsonify(v6_analyze(records,duration,time.time())),200,{'Cache-Control':'no-store'}
