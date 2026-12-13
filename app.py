@@ -172,3 +172,40 @@ def diagnostics():
         'server_time': now,
         'symbols': result
     })
+from collections import deque
+
+tick_history = {
+    symbol: deque(maxlen=20000)
+    for symbol in SYMBOLS
+}
+
+original_process_event = process_event
+
+def process_event(event, payload):
+    original_process_event(event, payload)
+
+    with lock:
+        for symbol, tick in prices.items():
+            stamp = tick['received_at']
+            records = tick_history[symbol]
+
+            if not records or stamp > records[-1]['time']:
+                records.append({
+                    'time': stamp,
+                    'price': tick['price']
+                })
+
+@app.route('/api/ticks')
+def get_ticks():
+    ensure_started()
+
+    with lock:
+        result = {
+            symbol: {
+                'count': len(records),
+                'latest': list(records)[-10:]
+            }
+            for symbol, records in tick_history.items()
+        }
+
+    return jsonify(result)
