@@ -10,7 +10,7 @@ from flask import Flask, jsonify, send_from_directory
 
 app = Flask(__name__)
 API_KEY = os.environ['OTCHARTS_API_KEY'].strip()
-DB = '/tmp/hj_fast_scan.sqlite3'
+DB = '/tmp/hj_fast_scan_v5.sqlite3'
 SYMBOLS = ['EURUSD_otc', 'GBPUSD_otc', 'USDJPY_otc', 'AUDUSD_otc', 'USDCAD_otc']
 HEADERS = {'Authorization': 'Bearer ' + API_KEY}
 lock = threading.Lock()
