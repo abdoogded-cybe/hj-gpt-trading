@@ -327,3 +327,97 @@ def v6_scan(symbol, duration):
     if not connected_now:
         return jsonify({'direction':'WAIT','elite_candidate':False,'reason':'Disconnected','mode':'DEMO'})
     return jsonify(v6_analyze(records,duration,time.time())),200,{'Cache-Control':'no-store'}
+# V6 demo tracking and automatic elite monitoring
+import uuid
+from flask import request
+
+v6_lock = threading.Lock()
+v6_active = {}
+v6_history = deque(maxlen=500)
+v6_last = {}
+v6_worker_started = False
+
+def v6_settle(t, records, now):
+    if now < t['deadline']:
+        return None
+    before = next((x for x in reversed(records) if x['time'] <= t['deadline']), None)
+    after = next((x for x in records if x['time'] >= t['deadline']), None)
+    if before and after and t['deadline']-before['time'] <= 1.5 and after['time']-t['deadline'] <= 1.5:
+        p = before['price']
+        outcome = 'TIE' if p == t['entry'] else 'CORRECT' if (p > t['entry']) == (t['direction'] == 'BUY') else 'INCORRECT'
+        return {'result': outcome, 'exit': p, 'exit_time': before['time']}
+    if now > t['deadline'] + 2:
+        return {'result':'INVALID','exit':None,'exit_time':None}
+    return None
+
+def v6_record(symbol, duration, result, tick, kind, now):
+    if result.get('direction') not in ('BUY','SELL') or not tick or not 0 <= now-tick['time'] <= 1:
+        return None
+    key = (symbol, duration, kind)
+    with v6_lock:
+        if now-v6_last.get(key, 0) < (duration if kind == 'ELITE' else 5) or len(v6_active) >= 100:
+            return None
+        t = {'id':uuid.uuid4().hex,'asset':symbol,'duration':duration,'direction':result['direction'],'kind':kind,'entry':tick['price'],'entry_time':tick['time'],'deadline':now+duration,'started':now,'score':result.get('score')}
+        v6_active[t['id']] = t
+        v6_last[key] = now
+        return dict(t)
+
+def v6_tracking_loop():
+    last_scan = 0
+    while True:
+        try:
+            with lock:
+                snapshots = {s:list(tick_history[s]) for s in SYMBOLS}
+                live = state == 'CONNECTED'
+            now = time.time()
+            with v6_lock:
+                for key,t in list(v6_active.items()):
+                    result = v6_settle(t,snapshots[t['asset']],now)
+                    if result is not None:
+                        v6_history.appendleft({**t,**result})
+                        del v6_active[key]
+            if live and now-last_scan >= 5:
+                last_scan = now
+                for symbol,records in snapshots.items():
+                    if not records: continue
+                    result = v6_analyze(records,15,now)
+                    if result.get('elite_candidate'):
+                        v6_record(symbol,15,result,records[-1],'ELITE',time.time())
+        except Exception as e:
+            print('V6 tracker:',type(e).__name__,flush=True)
+        time.sleep(0.5)
+
+def v6_start_tracker():
+    global v6_worker_started
+    ensure_started()
+    with v6_lock:
+        if not v6_worker_started:
+            v6_worker_started = True
+            threading.Thread(target=v6_tracking_loop,daemon=True).start()
+
+@app.route('/api/v6/demo/<symbol>/<int:duration>',methods=['POST'])
+def v6_demo_scan(symbol,duration):
+    if symbol not in SYMBOLS or duration not in V6_FRAMES:
+        return jsonify({'error':'Unsupported symbol or duration'}),400
+    v6_start_tracker()
+    with lock:
+        records = list(tick_history[symbol])
+        live = state == 'CONNECTED'
+    now = time.time()
+    result = v6_analyze(records,duration,now) if live else {'direction':'WAIT','reason':'Disconnected','mode':'DEMO'}
+    result['recorded'] = v6_record(symbol,duration,result,records[-1] if records else None,'MANUAL',now)
+    return jsonify(result)
+
+@app.route('/api/v6/tracker')
+def v6_tracker():
+    v6_start_tracker()
+    with v6_lock:
+        active = list(v6_active.values())
+        history = list(v6_history)
+    stats = {}
+    for kind in ('MANUAL','ELITE'):
+        counts = {r:sum(t['kind']==kind and t['result']==r for t in history) for r in ('CORRECT','INCORRECT','TIE','INVALID')}
+        n = counts['CORRECT']+counts['INCORRECT']
+        counts['accuracy'] = round(100*counts['CORRECT']/n,1) if n else None
+        stats[kind] = counts
+    return jsonify({'mode':'DEMO','elite_duration':15,'active':active,'history':history,'stats':stats,'server_time':time.time()}),200,{'Cache-Control':'no-store'}
