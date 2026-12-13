@@ -149,3 +149,26 @@ def market_prices():
         histories=dict(history_status)
     if current=='CONNECTED' and not live: current='WAITING_FOR_TICKS'
     return jsonify({'bot':'HJ GPT Trading','version':'FAST-SCAN-4','mode':'DEMO','status':current,'prices':live,'candles':candles,'history_status':histories}),200,{'Cache-Control':'no-store'}
+@app.route('/api/diagnostics')
+def diagnostics():
+    now = time.time()
+    with lock:
+        result = {}
+        for symbol in SYMBOLS:
+            tick = prices.get(symbol)
+            age = round(now - tick['received_at'], 3) if tick else None
+
+            result[symbol] = {
+                'price': tick['price'] if tick else None,
+                'data_age_seconds': age,
+                'fresh': age is not None and 0 <= age < 3,
+                'historical_candles': len(
+                    closes(symbol, int(now // 60))
+                )
+            }
+
+    return jsonify({
+        'provider': 'OTCharts',
+        'server_time': now,
+        'symbols': result
+    })
