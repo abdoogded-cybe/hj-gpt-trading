@@ -13,6 +13,29 @@ prices={}; ticks={s:deque(maxlen=20000) for s in SYMBOLS}
 cache={s:{f:{} for f in TFS} for s in SYMBOLS}
 alerts=deque(maxlen=100); history=deque(maxlen=500); last={}; stats={'CORRECT':0,'INCORRECT':0,'TIE':0,'INVALID':0}
 status={s:'PENDING' for s in SYMBOLS}
+active={}
+STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
+def persist():
+    try:
+        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats},f)
+        os.replace(STORE+'.tmp',STORE)
+    except OSError as e: print('history storage:',str(e),flush=True)
+try:
+    with open(STORE) as f: saved=json.load(f)
+    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{}))
+except (OSError,ValueError,TypeError): pass
+
+def settle():
+    now=time.time()
+    with lock:
+        for ident,a in list(active.items()):
+            if now<a['deadline']: continue
+            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
+            if tick is None and now<a['deadline']+5: continue
+            p=tick['price'] if tick else None
+            result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
+            a.update(result=result,exit=p); history.appendleft(a); stats[result]+=1; del active[ident]; persist()
+
 
 def ingest(s,p,t):
     with lock:
@@ -81,7 +104,9 @@ def load(s):
 
 def historical():
     while True:
-        for s in SYMBOLS: load(s)
+        workers=[threading.Thread(target=load,args=(s,),daemon=True) for s in SYMBOLS]
+        for w in workers: w.start()
+        for w in workers: w.join()
         time.sleep(300)
 
 def closed(s,f,now):
@@ -118,6 +143,7 @@ def analyze(s,d,now):
 def monitor():
     while True:
         try:
+            settle()
             now=time.time()
             for s in SYMBOLS:
                 candidates=[analyze(s,d,now) for d in FRAMES]; candidates=[r for r in candidates if r['elite_candidate']]
@@ -126,7 +152,7 @@ def monitor():
                 with lock:
                     k=(s,r['direction']); tick=prices.get(s)
                     if not tick or time.time()-tick['received_at']>2 or now-last.get(k,0)<max(60,r['duration']): continue
-                    last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a); history.appendleft(a)
+                    last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a)
         except Exception as e: print('monitor:',type(e).__name__,flush=True)
         time.sleep(5)
 
@@ -148,23 +174,38 @@ def market():
         live={s:p for s,p in prices.items() if now-p['received_at']<15}
         return jsonify(bot='HJ GPT Trading',version='V7',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
 @app.route('/api/v6/scan/<s>/<int:d>')
-@app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def scan(s,d):
     ensure()
     if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
     return jsonify(analyze(s,d,time.time()))
+@app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
+def demo(s,d):
+    ensure(); direction=request.args.get('direction','').upper(); now=time.time()
+    if s not in SYMBOLS or d not in FRAMES or direction not in ('BUY','SELL'): return jsonify(error='Invalid manual demo request'),400
+    with lock:
+        tick=prices.get(s)
+        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=5: return jsonify(error='No fresh market price'),409
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='MANUAL',result='PENDING'); active[a['id']]=a; persist()
+        return jsonify(a)
 @app.route('/api/v6/tracker')
 def tracker():
     ensure(); now=time.time()
-    with lock:return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=[],history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=None),'ELITE':dict(stats,accuracy=None)},elite_duration='AUTO')
+    settle()
+    with lock:
+        n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
+        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':{'accuracy':None}},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
-    with lock:history.clear()
+    with lock:
+        history.clear()
+        for k in stats: stats[k]=0
+        persist()
     return jsonify(ok=True)
 @app.route('/api/v7/reset',methods=['POST'])
 def reset():
     with lock:
         for k in stats:stats[k]=0
+        persist()
     return jsonify(ok=True)
 @app.route('/api/diagnostics')
 def diag():
