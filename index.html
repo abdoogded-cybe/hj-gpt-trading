@@ -1,40 +1,973 @@
+
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HJ GPT Trading</title><style>
-*{box-sizing:border-box}body{margin:0;padding:20px;background:#060c17;color:white;font-family:Arial,sans-serif}main{max-width:550px;margin:auto}h1{text-align:center;color:#38bdf8}.sub,footer{text-align:center;color:#94a3b8;font-size:12px;line-height:1.7}.panel{background:#111e30;border:1px solid #284669;border-radius:20px;padding:20px;margin-top:20px}label{display:block;color:#a7bfd5;margin-bottom:8px}select,button{width:100%;padding:15px;border-radius:12px;font-size:16px;margin-bottom:15px}select{background:#081323;color:white;border:1px solid #34516e}button{background:linear-gradient(90deg,#2563eb,#0ea5e9);border:0;color:white;font-weight:bold}button:disabled{opacity:.5}#signal{text-align:center;font-size:38px;font-weight:bold;padding:16px;color:#38bdf8}#details,#connection,#price{text-align:center;color:#a7bfd5;line-height:1.7;white-space:pre-line}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.tile{background:#081323;padding:12px 5px;border-radius:12px;text-align:center;font-size:12px;color:#94a3b8}.tile strong{display:block;font-size:23px;margin-top:10px}.green{color:#22c55e}.red{color:#ef4444}.blue{color:#38bdf8}.record{padding:12px 0;border-bottom:1px solid #284669;font-size:13px;white-space:pre-line}footer{padding:25px 0}
-</style></head><body><main><h1>HJ GPT TRADING</h1><p class="sub">FAST OTC SCAN V5 â MULTI INDICATOR</p><p id="connection">CONNECTING...</p><div class="panel"><label for="asset">Select Asset</label><select id="asset"><option value="EURUSD_otc">EUR/USD OTC</option><option value="GBPUSD_otc">GBP/USD OTC</option><option value="USDJPY_otc">USD/JPY OTC</option><option value="AUDUSD_otc">AUD/USD OTC</option><option value="USDCAD_otc">USD/CAD OTC</option></select><p id="price">Price: â</p><label for="duration">Signal Duration</label><select id="duration"><option value="15">15 Seconds</option><option value="60" selected>1 Minute</option><option value="180">3 Minutes</option><option value="300">5 Minutes</option></select><button id="btn" disabled>â¡ QUICK SCAN</button><div id="signal">WAIT</div><div id="details">Loading historical candles...</div></div><div class="panel"><h3>Active Signals</h3><div id="active"></div></div><div class="panel"><h3>Signal Performance</h3><div class="grid"><div class="tile">CORRECT<strong id="wins" class="green">0</strong></div><div class="tile">INCORRECT<strong id="losses" class="red">0</strong></div><div class="tile">ACCURACY<strong id="accuracy" class="blue">â</strong></div></div></div><div class="panel"><h3>Signal History</h3><div id="history"></div><button id="reset">RESET STATISTICS</button></div><footer>HJ GPT TRADING<br>OTCharts Market Data<br>Experimental signals â no automatic trades.<br>Keep the page open to track outcomes.<br>15-second signals use 1-minute candles; outcomes are approximate.</footer></main><script>
-'use strict';
-const $=id=>document.getElementById(id);
-const pairs=['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc'];
-const states=Object.fromEntries(pairs.map(p=>[p,{price:null,last:0,bars:[],minute:-1,historyStatus:'PENDING'}]));
-let history=[], trades=[], connected=false, scan=null, lastKey='', lastClick=0;
-try{history=JSON.parse(localStorage.getItem('hj_otc_history')||'[]');if(!Array.isArray(history))history=[];}catch(e){history=[];}
-const mean=a=>a.reduce((s,x)=>s+x,0)/a.length;
-function ema(a,n){let v=a[0];return a.map(x=>v+=(x-v)*2/(n+1));}
-function rsi(a,n=14){let g=0,l=0;for(let i=1;i<=n;i++){let d=a[i]-a[i-1];g+=Math.max(d,0);l+=Math.max(-d,0);}g/=n;l/=n;for(let i=n+1;i<a.length;i++){let d=a[i]-a[i-1];g=(g*(n-1)+Math.max(d,0))/n;l=(l*(n-1)+Math.max(-d,0))/n;}return l===0?(g===0?50:100):100-100/(1+g/l);}
-function analyze(a){
- if(a.length<60||!a.every(v=>Number.isFinite(v)&&v>0))return {direction:'WAIT',votes:[],buy:0,sell:0};
- const p=a.at(-1), f=ema(a,9).at(-1),s=ema(a,21).at(-1),t=ema(a,50).at(-1),r=rsi(a);
- const e=ema(a,26),m=ema(a,12).map((x,i)=>x-e[i]),ms=ema(m,9).at(-1);
- const w=a.slice(-20),mid=mean(w),sd=Math.sqrt(mean(w.map(x=>(x-mid)**2)));
- const rs=Array.from({length:14},(_,i)=>rsi(a.slice(0,a.length-13+i)));
- const lo=Math.min(...rs),hi=Math.max(...rs),st=hi===lo?50:100*(r-lo)/(hi-lo);
- const range=a.slice(-21,-1),support=Math.min(...range),resistance=Math.max(...range);
- const momentum=p-a.at(-6);
- const sign=x=>x>0?1:x<0?-1:0;
- const votes=[['EMA',f>s&&s>t?1:f<s&&s<t?-1:0],['RSI',r>52&&r<70?1:r<48&&r>30?-1:0],['MACD',sign(m.at(-1)-ms)],['Bollinger',sd===0?0:p>mid+2*sd?-1:p<mid-2*sd?1:0],['Stoch RSI',st>20&&st<80?sign(rs.at(-1)-rs.at(-2)):0],['Momentum',sign(momentum)],['Close breakout',p>resistance?1:p<support?-1:0]];
- const buy=votes.filter(x=>x[1]===1).length,sell=votes.filter(x=>x[1]===-1).length;
- const direction=buy>=4&&buy-sell>=3&&r<75?'BUY':sell>=4&&sell-buy>=3&&r>25?'SELL':'WAIT';
- return {direction,votes,buy,sell};
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HJ GPT Trading</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+margin:0;
+padding:14px;
+background:radial-gradient(ellipse at top,#10243c,#060c17 65%);
+color:#eaf2ff;
+font-family:Arial,sans-serif
 }
-function fresh(s){const age=Date.now()/1000-s.last;return connected&&Number.isFinite(s.price)&&s.price>0&&age>=-5&&age<=15;}
-function ready(s){return fresh(s)&&s.bars.length>=60&&s.minute===Math.floor(Date.now()/60000);}
-function display(t,c){$('signal').textContent=t;$('signal').style.color=c;}
-function line(parent,text){const d=document.createElement('div');d.className='record';d.textContent=text;parent.appendChild(d);}
-function stats(){const w=history.filter(x=>x.result==='CORRECT').length,l=history.filter(x=>x.result==='INCORRECT').length;$('wins').textContent=w;$('losses').textContent=l;$('accuracy').textContent=w+l?(100*w/(w+l)).toFixed(1)+'%':'â';$('history').replaceChildren();history.slice(0,30).forEach(x=>line($('history'),[x.asset,x.direction,x.result,x.date].join(' | ')));}
-function render(){const s=states[$('asset').value];$('price').textContent='Price: '+(fresh(s)?s.price:'â');$('btn').disabled=!ready(s);$('reset').disabled=trades.length>0;let info='Historical candles: '+s.bars.length+'/150\n'+(ready(s)?'READY â Quick Scan Available':'History: '+s.historyStatus+'\nWaiting for valid market data');if(scan&&scan.asset===$('asset').value){info+='\nLast scan: '+scan.direction+' â BUY '+scan.buy+'/7 | SELL '+scan.sell+'/7 | Agreement '+Math.round(100*Math.max(scan.buy,scan.sell)/7)+'%\n'+scan.votes.map(([n,v])=>n+': '+(v===1?'BUY':v===-1?'SELL':'NEUTRAL')).join('\n')+'\n'+scan.note;} $('details').textContent=info;}
-async function poll(){const c=new AbortController(),timeout=setTimeout(()=>c.abort(),15000);try{const minute=Math.floor(Date.now()/60000);const response=await fetch('/api/prices',{cache:'no-store',signal:c.signal});if(!response.ok)throw Error('HTTP '+response.status);const d=await response.json();if(d.version!=='FAST-SCAN-4')throw Error('Server version mismatch');connected=d.status==='CONNECTED';for(const p of pairs){const s=states[p],x=d.prices?.[p],a=d.candles?.[p];s.bars=Array.isArray(a)&&a.every(v=>Number.isFinite(v)&&v>0)?a.slice(-150):[];s.minute=minute;s.historyStatus=d.history_status?.[p]||'PENDING';s.price=x?.price??null;s.last=x?.received_at??0;} $('connection').textContent=connected?'â CONNECTED':d.status;$('connection').style.color=connected?'#22c55e':'#facc15';}catch(e){connected=false;$('connection').textContent='OFFLINE / '+e.message;$('connection').style.color='#ef4444';}finally{clearTimeout(timeout);tick();render();setTimeout(poll,3000);}}
-function generate(){const asset=$('asset').value,s=states[asset];if(!ready(s))return;const result=analyze(s.bars),duration=Number($('duration').value),now=Date.now();scan={asset,...result,note:result.direction==='WAIT'?'Insufficient indicator agreement.':'Experimental signal; agreement is not win probability.'};display(result.direction,result.direction==='BUY'?'#22c55e':result.direction==='SELL'?'#ef4444':'#facc15');if(result.direction!=='WAIT'){const key=[asset,duration,result.direction].join('|');if(trades.some(t=>t.key===key&&now-t.started<5000)||(key===lastKey&&now-lastClick<5000)){scan.note='Duplicate not recorded; scan remains available.';}else{trades.push({key,asset,direction:result.direction,entry:s.price,started:now,deadline:now+duration*1000});lastKey=key;lastClick=now;}}render();tick();}
-function finish(t,result){history.unshift({asset:t.asset,direction:t.direction,result,date:new Date().toLocaleString()});history=history.slice(0,1000);try{localStorage.setItem('hj_otc_history',JSON.stringify(history));}catch(e){}trades=trades.filter(x=>x!==t);stats();}
-function tick(){const now=Date.now();for(const t of [...trades]){const s=states[t.asset];if(now<t.deadline)continue;if(fresh(s)&&s.last*1000>=t.deadline&&s.last*1000<=t.deadline+5000&&now<=t.deadline+8000){finish(t,s.price===t.entry?'TIE':(t.direction==='BUY'?s.price>t.entry:s.price<t.entry)?'CORRECT':'INCORRECT');}else if(now>t.deadline+8000)finish(t,'INVALID');}const active=$('active');active.replaceChildren();if(!trades.length)active.textContent='No active signals';for(const t of trades){const n=Math.max(0,Math.ceil((t.deadline-now)/1000));line(active,t.asset+' | '+t.direction+' | '+String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0')+'\nEntry: '+t.entry+(n===0?' â checking result':''));} $('reset').disabled=trades.length>0;}
-$('btn').onclick=generate;$('asset').onchange=()=>{scan=null;display('WAIT','#38bdf8');render();};$('duration').onchange=()=>{scan=null;display('WAIT','#38bdf8');render();};$('reset').onclick=()=>{if(!trades.length&&confirm('Reset signal history?')){history=[];try{localStorage.removeItem('hj_otc_history');}catch(e){}stats();}};stats();render();poll();setInterval(()=>{tick();$('btn').disabled=!ready(states[$('asset').value]);},250);
-</script></body></html>
+main{max-width:550px;margin:auto}
+h1{
+text-align:center;
+color:#38bdf8;
+font-size:26px;
+margin:20px 0 4px
+}
+.sub,footer{
+text-align:center;
+color:#94a3b8;
+font-size:12px;
+line-height:1.7
+}
+.panel{
+background:#111e30;
+border:1px solid #284669;
+border-radius:20px;
+padding:16px;
+margin-top:16px;
+box-shadow:0 10px 30px #0003
+}
+h3{margin:0 0 16px;font-size:17px}
+label{
+display:block;
+color:#a7bfd5;
+margin-bottom:8px;
+font-size:13px
+}
+select,button{
+width:100%;
+padding:14px;
+border-radius:12px;
+font-size:16px;
+margin-bottom:12px
+}
+select{
+background:#081323;
+color:white;
+border:1px solid #34516e
+}
+button{
+background:linear-gradient(90deg,#2563eb,#0ea5e9);
+border:0;
+color:white;
+font-weight:bold;
+cursor:pointer
+}
+button:disabled{
+opacity:.5;
+cursor:default
+}
+#signal{
+text-align:center;
+font-size:42px;
+font-weight:bold;
+padding:10px;
+color:#38bdf8
+}
+#details,#connection,#price{
+text-align:center;
+color:#a7bfd5;
+line-height:1.7;
+white-space:pre-line;
+font-size:13px
+}
+.grid{
+display:grid;
+grid-template-columns:repeat(3,minmax(0,1fr));
+gap:8px
+}
+.tile{
+background:#081323;
+padding:12px 3px;
+border-radius:12px;
+text-align:center;
+font-size:11px;
+color:#94a3b8
+}
+.tile strong{
+display:block;
+font-size:23px;
+margin-top:8px
+}
+.green{color:#22c55e}
+.red{color:#ef4444}
+.blue{color:#38bdf8}
+.neutral{color:#94a3b8}
+.record{
+background:#081323;
+border-radius:10px;
+padding:12px;
+margin:6px 0;
+font-size:13px;
+white-space:pre-line;
+overflow-wrap:anywhere
+}
+footer{padding:25px 0}
+.indicator{
+display:flex;
+align-items:center;
+justify-content:space-between;
+padding:11px 12px;
+background:#081323;
+border-radius:10px;
+margin:6px 0;
+font-size:13px
+}
+.indicator b{font-size:12px}
+.meter{
+height:7px;
+border-radius:8px;
+background:#26364b;
+overflow:hidden;
+margin:12px 0
+}
+.meter div{
+height:100%;
+background:#38bdf8;
+transition:width .2s
+}
+.agreement{
+text-align:center;
+font-size:24px;
+font-weight:bold
+}
+.note{
+font-size:12px;
+color:#a7bfd5;
+line-height:1.5;
+margin-top:12px
+}
+.signalbox{
+background:#081323;
+border-radius:15px;
+padding:8px 12px;
+margin:10px 0
+}
+.sectionlabel{
+font-size:11px;
+letter-spacing:1.5px;
+text-align:center;
+color:#94a3b8;
+margin-top:10px
+}
+#reset{margin:15px 0 0}
+.tradehead{
+display:flex;
+justify-content:space-between;
+gap:8px;
+font-weight:bold
+}
+.tradeclock{
+font-size:22px;
+text-align:right;
+font-variant-numeric:tabular-nums
+}
+.tradebar{
+height:5px;
+background:#26364b;
+border-radius:6px;
+overflow:hidden;
+margin-top:8px
+}
+.tradebar div{
+height:100%;
+background:#38bdf8
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>HJ GPT TRADING</h1>
+<p class="sub">FAST OTC SCAN V5 / ANALYTICS DASHBOARD</p>
+<p id="connection">CONNECTING...</p>
+
+<div class="panel">
+
+<label for="asset">Select Asset</label>
+
+<select id="asset">
+<option value="EURUSD_otc">EUR/USD OTC</option>
+<option value="GBPUSD_otc">GBP/USD OTC</option>
+<option value="USDJPY_otc">USD/JPY OTC</option>
+<option value="AUDUSD_otc">AUD/USD OTC</option>
+<option value="USDCAD_otc">USD/CAD OTC</option>
+</select>
+
+<p id="price">Price: —</p>
+
+<label for="duration">Signal Duration</label>
+
+<select id="duration">
+<option value="15">15 Seconds</option>
+<option value="60" selected>1 Minute</option>
+<option value="180">3 Minutes</option>
+<option value="300">5 Minutes</option>
+</select>
+
+<button id="btn" disabled>QUICK SCAN</button>
+
+<div class="signalbox">
+<div class="sectionlabel">TRADING SIGNAL</div>
+<div id="signal">WAIT</div>
+<div id="details">Loading historical candles...</div>
+</div>
+
+</div>
+
+<div class="panel">
+
+<h3>Technical Indicators</h3>
+
+<div class="grid">
+
+<div class="tile">
+BUY
+<strong id="buyCount" class="green">—</strong>
+</div>
+
+<div class="tile">
+SELL
+<strong id="sellCount" class="red">—</strong>
+</div>
+
+<div class="tile">
+NEUTRAL
+<strong id="neutralCount">—</strong>
+</div>
+
+</div>
+
+<div class="sectionlabel">INDICATOR AGREEMENT</div>
+
+<div id="agreement" class="agreement">—</div>
+
+<div class="meter">
+<div id="agreementBar" style="width:0%"></div>
+</div>
+
+<div id="indicators"></div>
+
+<div id="scanNote" class="note">
+Run Quick Scan to view indicator results.
+</div>
+
+</div>
+
+<div class="panel">
+<h3>Active Signals</h3>
+<div id="active"></div>
+</div>
+
+<div class="panel">
+
+<h3>Signal Performance</h3>
+
+<div class="grid">
+
+<div class="tile">
+CORRECT
+<strong id="wins" class="green">0</strong>
+</div>
+
+<div class="tile">
+INCORRECT
+<strong id="losses" class="red">0</strong>
+</div>
+
+<div class="tile">
+ACCURACY
+<strong id="accuracy" class="blue">—</strong>
+</div>
+
+</div>
+
+<p class="note" id="excluded"></p>
+
+</div>
+
+<div class="panel">
+
+<h3>Signal History</h3>
+
+<div id="history"></div>
+
+<button id="reset">RESET STATISTICS</button>
+
+</div>
+
+<footer>
+HJ GPT TRADING<br>
+OTCharts Market Data<br>
+Experimental signals — no automatic trades.<br>
+Keep the page open to track outcomes.<br>
+15-second signals use 1-minute candles;
+outcomes are approximate.
+</footer>
+
+</main>
+
+<script>
+
+'use strict';
+
+const $=id=>document.getElementById(id);
+
+const pairs=[
+'EURUSD_otc',
+'GBPUSD_otc',
+'USDJPY_otc',
+'AUDUSD_otc',
+'USDCAD_otc'
+];
+
+const states=Object.fromEntries(
+pairs.map(p=>[p,{
+price:null,
+last:0,
+bars:[],
+minute:-1,
+historyStatus:'PENDING'
+}])
+);
+
+let history=[],
+trades=[],
+connected=false,
+scan=null,
+lastKey='',
+lastClick=0;
+
+try{
+history=JSON.parse(
+localStorage.getItem('hj_otc_history')||'[]'
+);
+if(!Array.isArray(history))history=[];
+}catch(e){
+history=[];
+}
+
+const mean=a=>a.reduce((s,x)=>s+x,0)/a.length;
+
+function ema(a,n){
+let v=a[0];
+return a.map(x=>v+=(x-v)*2/(n+1));
+}
+
+function rsi(a,n=14){
+
+let g=0,l=0;
+
+for(let i=1;i<=n;i++){
+let d=a[i]-a[i-1];
+g+=Math.max(d,0);
+l+=Math.max(-d,0);
+}
+
+g/=n;
+l/=n;
+
+for(let i=n+1;i<a.length;i++){
+let d=a[i]-a[i-1];
+g=(g*(n-1)+Math.max(d,0))/n;
+l=(l*(n-1)+Math.max(-d,0))/n;
+}
+
+return l===0?
+(g===0?50:100):
+100-100/(1+g/l);
+
+}
+
+function analyze(a){
+
+if(a.length<60||
+!a.every(v=>Number.isFinite(v)&&v>0)){
+return {
+direction:'WAIT',
+votes:[],
+buy:0,
+sell:0
+};
+}
+
+const p=a.at(-1),
+f=ema(a,9).at(-1),
+s=ema(a,21).at(-1),
+t=ema(a,50).at(-1),
+r=rsi(a);
+
+const e=ema(a,26),
+m=ema(a,12).map((x,i)=>x-e[i]),
+ms=ema(m,9).at(-1);
+
+const w=a.slice(-20),
+mid=mean(w),
+sd=Math.sqrt(
+mean(w.map(x=>(x-mid)**2))
+);
+
+const rs=Array.from(
+{length:14},
+(_,i)=>rsi(a.slice(0,a.length-13+i))
+);
+
+const lo=Math.min(...rs),
+hi=Math.max(...rs),
+st=hi===lo?50:100*(r-lo)/(hi-lo);
+
+const range=a.slice(-21,-1),
+support=Math.min(...range),
+resistance=Math.max(...range);
+
+const momentum=p-a.at(-6);
+
+const sign=x=>x>0?1:x<0?-1:0;
+
+const votes=[
+
+['EMA',
+f>s&&s>t?1:f<s&&s<t?-1:0],
+
+['RSI',
+r>52&&r<70?1:r<48&&r>30?-1:0],
+
+['MACD',
+sign(m.at(-1)-ms)],
+
+['Bollinger',
+sd===0?0:p>mid+2*sd?-1:p<mid-2*sd?1:0],
+
+['Stoch RSI',
+st>20&&st<80?
+sign(rs.at(-1)-rs.at(-2)):0],
+
+['Momentum',
+sign(momentum)],
+
+['Close breakout',
+p>resistance?1:p<support?-1:0]
+
+];
+
+const buy=votes.filter(x=>x[1]===1).length,
+sell=votes.filter(x=>x[1]===-1).length;
+
+const direction=
+buy>=4&&buy-sell>=3&&r<75?'BUY':
+sell>=4&&sell-buy>=3&&r>25?'SELL':
+'WAIT';
+
+return {direction,votes,buy,sell};
+
+}
+
+function fresh(s){
+
+const age=Date.now()/1000-s.last;
+
+return connected&&
+Number.isFinite(s.price)&&
+s.price>0&&
+age>=-5&&
+age<=15;
+
+}
+
+function ready(s){
+
+return fresh(s)&&
+s.bars.length>=60&&
+s.minute===Math.floor(Date.now()/60000);
+
+}
+
+function display(t,c){
+
+$('signal').textContent=t;
+$('signal').style.color=c;
+
+}
+
+function line(parent,text){
+
+const d=document.createElement('div');
+
+d.className='record';
+d.textContent=text;
+
+parent.appendChild(d);
+
+}
+
+function stats(){
+
+const w=history.filter(
+x=>x.result==='CORRECT'
+).length;
+
+const l=history.filter(
+x=>x.result==='INCORRECT'
+).length;
+
+$('wins').textContent=w;
+$('losses').textContent=l;
+
+$('accuracy').textContent=
+w+l?(100*w/(w+l)).toFixed(1)+'%':'—';
+
+$('excluded').textContent=
+'Ties: '+history.filter(x=>x.result==='TIE').length+
+' | Invalid: '+history.filter(x=>x.result==='INVALID').length+
+' (excluded from accuracy)';
+
+$('history').replaceChildren();
+
+history.slice(0,30).forEach(
+x=>line(
+$('history'),
+[x.asset,x.direction,x.result,x.date].join(' | ')
+)
+);
+
+}
+
+function render(){
+
+const s=states[$('asset').value];
+
+$('price').textContent=
+'Price: '+(fresh(s)?s.price:'—');
+
+$('btn').disabled=!ready(s);
+
+$('reset').disabled=trades.length>0;
+
+const age=fresh(s)?
+Math.max(
+0,
+Math.floor(Date.now()/1000-s.last)
+)+'s':'—';
+
+$('details').textContent=
+'Historical candles: '+s.bars.length+'/150\n'+
+(ready(s)?
+'READY / Quick Scan Available':
+'History: '+s.historyStatus+
+' / Waiting for valid market data')+
+'\nLast price update: '+age;
+
+const current=
+scan&&scan.asset===$('asset').value?
+scan:null;
+
+const names=[
+'EMA',
+'RSI',
+'MACD',
+'Bollinger',
+'Stoch RSI',
+'Momentum',
+'Close breakout'
+];
+
+const count=current?.votes.length||0;
+
+const pct=count?
+Math.round(
+100*Math.max(current.buy,current.sell)/count
+):0;
+
+$('buyCount').textContent=
+count?current.buy:'—';
+
+$('sellCount').textContent=
+count?current.sell:'—';
+
+$('neutralCount').textContent=
+count?count-current.buy-current.sell:'—';
+
+$('agreement').textContent=
+count?pct+'%':'—';
+
+$('agreementBar').style.width=pct+'%';
+
+$('indicators').replaceChildren();
+
+for(const name of names){
+
+const v=current?.votes.find(
+x=>x[0]===name
+)?.[1];
+
+const row=document.createElement('div');
+row.className='indicator';
+
+const label=document.createElement('span');
+label.textContent=name;
+
+const status=document.createElement('b');
+
+status.className=
+v===1?'green':
+v===-1?'red':
+'neutral';
+
+status.textContent=
+v===1?'BUY':
+v===-1?'SELL':
+v===0?'NEUTRAL':'—';
+
+row.append(label,status);
+
+$('indicators').appendChild(row);
+
+}
+
+$('scanNote').textContent=current?
+current.note+' Agreement is not win probability.':
+'Run Quick Scan to view indicator results.';
+
+}
+
+async function poll(){
+
+const c=new AbortController();
+
+const timeout=setTimeout(
+()=>c.abort(),15000
+);
+
+try{
+
+const minute=Math.floor(Date.now()/60000);
+
+const response=await fetch(
+'/api/prices',{
+cache:'no-store',
+signal:c.signal
+}
+);
+
+if(!response.ok)
+throw Error('HTTP '+response.status);
+
+const d=await response.json();
+
+if(d.version!=='FAST-SCAN-4')
+throw Error('Server version mismatch');
+
+connected=d.status==='CONNECTED';
+
+for(const p of pairs){
+
+const s=states[p],
+x=d.prices?.[p],
+a=d.candles?.[p];
+
+s.bars=
+Array.isArray(a)&&
+a.every(v=>Number.isFinite(v)&&v>0)?
+a.slice(-150):[];
+
+s.minute=minute;
+
+s.historyStatus=
+d.history_status?.[p]||'PENDING';
+
+s.price=x?.price??null;
+s.last=x?.received_at??0;
+
+}
+
+$('connection').textContent=
+connected?'● CONNECTED':d.status;
+
+$('connection').style.color=
+connected?'#22c55e':'#facc15';
+
+}catch(e){
+
+connected=false;
+
+$('connection').textContent=
+'OFFLINE / '+e.message;
+
+$('connection').style.color='#ef4444';
+
+}finally{
+
+clearTimeout(timeout);
+
+tick();
+render();
+
+setTimeout(poll,3000);
+
+}
+
+}
+
+function generate(){
+
+const asset=$('asset').value,
+s=states[asset];
+
+if(!ready(s))return;
+
+const result=analyze(s.bars),
+duration=Number($('duration').value),
+now=Date.now();
+
+scan={
+asset,
+...result,
+note:result.direction==='WAIT'?
+'Insufficient indicator agreement.':
+'Experimental signal.'
+};
+
+display(
+result.direction,
+result.direction==='BUY'?'#22c55e':
+result.direction==='SELL'?'#ef4444':
+'#facc15'
+);
+
+if(result.direction!=='WAIT'){
+
+const key=[
+asset,
+duration,
+result.direction
+].join('|');
+
+if(
+trades.some(
+t=>t.key===key&&now-t.started<5000
+)||
+(key===lastKey&&now-lastClick<5000)
+){
+
+scan.note=
+'Duplicate not recorded; scan remains available.';
+
+}else{
+
+trades.push({
+key,
+asset,
+direction:result.direction,
+entry:s.price,
+started:now,
+deadline:now+duration*1000
+});
+
+lastKey=key;
+lastClick=now;
+
+}
+
+}
+
+render();
+tick();
+
+}
+
+function finish(t,result){
+
+history.unshift({
+asset:t.asset,
+direction:t.direction,
+result,
+date:new Date().toLocaleString()
+});
+
+history=history.slice(0,1000);
+
+try{
+
+localStorage.setItem(
+'hj_otc_history',
+JSON.stringify(history)
+);
+
+}catch(e){}
+
+trades=trades.filter(x=>x!==t);
+
+stats();
+
+}
+
+function tick(){
+
+const now=Date.now();
+
+for(const t of [...trades]){
+
+const s=states[t.asset];
+
+if(now<t.deadline)continue;
+
+if(
+fresh(s)&&
+s.last*1000>=t.deadline&&
+s.last*1000<=t.deadline+5000&&
+now<=t.deadline+8000
+){
+
+finish(
+t,
+s.price===t.entry?'TIE':
+(t.direction==='BUY'?
+s.price>t.entry:
+s.price<t.entry)?
+'CORRECT':'INCORRECT'
+);
+
+}else if(now>t.deadline+8000){
+
+finish(t,'INVALID');
+
+}
+
+}
+
+const active=$('active');
+
+active.replaceChildren();
+
+if(!trades.length)
+active.textContent='No active signals';
+
+for(const t of trades){
+
+const n=Math.max(
+0,
+Math.ceil((t.deadline-now)/1000)
+);
+
+const card=document.createElement('div');
+card.className='record';
+
+const head=document.createElement('div');
+head.className='tradehead';
+
+const asset=document.createElement('span');
+asset.textContent=t.asset;
+
+const dir=document.createElement('span');
+
+dir.className=
+t.direction==='BUY'?'green':'red';
+
+dir.textContent=t.direction;
+
+head.append(asset,dir);
+
+const clock=document.createElement('div');
+
+clock.className='tradeclock';
+
+clock.textContent=
+String(Math.floor(n/60)).padStart(2,'0')+
+':'+
+String(n%60).padStart(2,'0');
+
+const entry=document.createElement('div');
+
+entry.textContent=
+'Entry: '+t.entry+
+(n===0?' — checking result':'');
+
+const bar=document.createElement('div');
+
+bar.className='tradebar';
+
+const fill=document.createElement('div');
+
+fill.style.width=
+Math.max(
+0,
+Math.min(
+100,
+100*(t.deadline-now)/(t.deadline-t.started)
+)
+)+'%';
+
+bar.append(fill);
+
+card.append(head,clock,entry,bar);
+
+active.append(card);
+
+}
+
+$('reset').disabled=trades.length>0;
+
+}
+
+$('btn').onclick=generate;
+
+$('asset').onchange=()=>{
+
+scan=null;
+display('WAIT','#38bdf8');
+render();
+
+};
+
+$('duration').onchange=()=>{
+
+scan=null;
+display('WAIT','#38bdf8');
+render();
+
+};
+
+$('reset').onclick=()=>{
+
+if(!trades.length&&confirm('Reset signal history?')){
+
+history=[];
+
+try{
+
+localStorage.removeItem('hj_otc_history');
+
+}catch(e){}
+
+stats();
+
+}
+
+};
+
+stats();
+render();
+poll();
+
+setInterval(()=>{
+
+tick();
+
+$('btn').disabled=
+!ready(states[$('asset').value]);
+
+},250);
+
+</script>
+</body>
+</html>
