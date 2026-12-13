@@ -6,7 +6,7 @@ app=Flask(__name__)
 KEY=os.environ.get('OTCHARTS_API_KEY','').strip()
 HEADERS={'Authorization':'Bearer '+KEY}
 SYMBOLS=['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc']
-FRAMES={15:(5,15),30:(15,30),60:(60,),120:(60,120),180:(60,180),300:(60,300)}
+FRAMES={15:(5,15),30:(15,30),60:(15,60),120:(60,120),180:(60,180),300:(60,300)}
 TFS=(5,15,30,60,120,180,300)
 lock=threading.RLock(); started=False; state='CONNECTING'
 prices={}; ticks={s:deque(maxlen=20000) for s in SYMBOLS}
@@ -126,20 +126,58 @@ def ema(values,n):
     for v in values[1:]: a+=2/(n+1)*(v-a)
     return a
 
-def votes(b):
-    c=[x[3] for x in b]; o,h,l,p=b[-1]
-    sign=lambda x:int(x>0)-int(x<0)
-    return {'trend':sign(ema(c,5)-ema(c,12)), 'momentum':sign(c[-1]-c[-4]), 'price_action':sign(p-o) if h>l and abs(p-o)/(h-l)>=.6 else 0,'breakout':1 if p>max(x[1] for x in b[-6:-1]) else -1 if p<min(x[2] for x in b[-6:-1]) else 0}
+def features(b):
+    c=[x[3] for x in b]
+    o,h,l,p=b[-1]
+    tr=[max(x[1]-x[2],abs(x[1]-b[i-1][3]),abs(x[2]-b[i-1][3])) for i,x in enumerate(b) if i]
+    atr=sum(tr[-14:])/14
+    changes=[y-x for x,y in zip(c,c[1:])][-14:]
+    gain=sum(max(x,0) for x in changes)
+    loss=sum(max(-x,0) for x in changes)
+    rsi=100*gain/(gain+loss) if gain+loss else 50
+    fast,slow=ema(c,9),ema(c,21)
+    macd=ema(c,12)-ema(c,26)
+    macds=[ema(c[:i],12)-ema(c[:i],26) for i in range(26,len(c)+1)]
+    hist=macd-ema(macds,9)
+    up=[]; down=[]
+    for a,z in zip(b,b[1:]):
+        u=z[1]-a[1]; d=a[2]-z[2]
+        up.append(u if u>max(d,0) else 0)
+        down.append(d if d>max(u,0) else 0)
+    dx=[]
+    for i in range(14,len(up)+1):
+        u=sum(up[i-14:i]); d=sum(down[i-14:i])
+        dx.append(100*abs(u-d)/(u+d) if u+d else 0)
+    adx=sum(dx[-14:])/14
+    mean=sum(c[-20:])/20
+    sd=math.sqrt(sum((x-mean)**2 for x in c[-20:])/20)
+    prior=b[-11:-1]
+    return dict(ema_gap=(fast-slow)/p,macd_hist=hist/p,rsi=rsi,atr_pct=atr/p,adx=adx,roc=(p/c[-5]-1),band_z=(p-mean)/sd if sd else 0,body=(p-o)/(h-l) if h>l else 0,structure=1 if p>max(x[1] for x in prior) else -1 if p<min(x[2] for x in prior) else 0)
+
+def votes(x):
+    sign=lambda v:int(v>0)-int(v<0)
+    return {'trend':sign(x['ema_gap']), 'momentum':sign(x['macd_hist']), 'rsi':1 if 52<x['rsi']<72 else -1 if 28<x['rsi']<48 else 0, 'roc':sign(x['roc']), 'price_action':sign(x['body']) if abs(x['body'])>=.5 else 0, 'structure':x['structure']}
 
 def analyze(s,d,now):
     frames=FRAMES[d]
     with lock:
         bs=[closed(s,f,now) for f in frames]; tick=prices.get(s); live=state=='CONNECTED'
-    result={'duration':d,'frames':frames,'counts':[len(b) for b in bs],'direction':'WAIT','elite_candidate':False,'mode':'DEMO'}
-    if not live or not tick or not 0<=now-tick['received_at']<=2 or min(map(len,bs))<15: return dict(result,reason='Waiting for fresh contiguous candles')
-    v={str(f):votes(b) for f,b in zip(frames,bs)}; allv=[x for q in v.values() for x in q.values()]; buy=allv.count(1); sell=allv.count(-1); n=len(allv)
-    direction='BUY' if buy>=math.ceil(n*.75) and not sell else 'SELL' if sell>=math.ceil(n*.75) and not buy else 'WAIT'
-    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,elite_candidate=direction!='WAIT' and max(buy,sell)==n,reason='Experimental agreement, not win probability')
+    result={'duration':d,'frames':frames,'counts':[len(b) for b in bs],'required_candles':35,'direction':'WAIT','elite_candidate':False,'mode':'DEMO','strategy':'V8_RULES'}
+    if not live or not tick or not 0<=now-tick['received_at']<=2 or min(map(len,bs))<35: return dict(result,reason='Waiting for 35 fresh contiguous candles per frame')
+    fs={str(f):features(b) for f,b in zip(frames,bs)}
+    v={f:votes(x) for f,x in fs.items()}
+    allv=[x for q in v.values() for x in q.values()]
+    buy=allv.count(1); sell=allv.count(-1); n=len(allv)
+    direction='BUY' if buy>=math.ceil(n*.67) and not sell else 'SELL' if sell>=math.ceil(n*.67) and not buy else 'WAIT'
+    filters=[]
+    for x in fs.values():
+        if x['adx']<20: filters.append('Weak trend')
+        if x['atr_pct']<=0: filters.append('No volatility')
+        if abs(x['band_z'])>2.5: filters.append('Extended price')
+        if direction=='BUY' and x['rsi']>=72 or direction=='SELL' and x['rsi']<=28: filters.append('Extended RSI')
+    if filters: direction='WAIT'
+    elite=direction!='WAIT' and max(buy,sell)>=math.ceil(n*.83) and all(x['adx']>=25 for x in fs.values())
+    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,reason=', '.join(sorted(set(filters))) if filters else 'V8 experimental agreement, not win probability')
 
 def monitor():
     while True:
@@ -173,7 +211,7 @@ def market():
     ensure(); now=time.time()
     with lock:
         live={s:p for s,p in prices.items() if now-p['received_at']<15}
-        return jsonify(bot='HJ GPT Trading',version='V7',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
+        return jsonify(bot='HJ GPT Trading',version='V8',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
 @app.route('/api/v6/scan/<s>/<int:d>')
 def scan(s,d):
     ensure()
@@ -190,7 +228,9 @@ def demo(s,d):
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
-        if source: a.update(elite_id=alert_id,signal_direction=source['direction'])
+        snapshot=analyze(s,d,now)
+        a.update(analysis=snapshot,entry_received_at=tick['received_at'])
+        if source: a.update(elite_id=alert_id,signal_direction=source['direction'],elite_analysis=source)
         active[a['id']]=a; persist()
         return jsonify(a)
 @app.route('/api/v6/tracker')
