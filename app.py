@@ -14,15 +14,16 @@ cache={s:{f:{} for f in TFS} for s in SYMBOLS}
 alerts=deque(maxlen=100); history=deque(maxlen=500); last={}; stats={'CORRECT':0,'INCORRECT':0,'TIE':0,'INVALID':0}
 status={s:'PENDING' for s in SYMBOLS}
 active={}
+elite_stats={k:0 for k in stats}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
-        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats},f)
+        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats},f)
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
-    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{}))
+    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{}))
 except (OSError,ValueError,TypeError): pass
 
 def settle():
@@ -34,7 +35,7 @@ def settle():
             if tick is None and now<a['deadline']+5: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
-            a.update(result=result,exit=p); history.appendleft(a); stats[result]+=1; del active[ident]; persist()
+            a.update(result=result,exit=p); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else stats)[result]+=1; del active[ident]; persist()
 
 
 def ingest(s,p,t):
@@ -185,7 +186,12 @@ def demo(s,d):
     with lock:
         tick=prices.get(s)
         if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=5: return jsonify(error='No fresh market price'),409
-        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='MANUAL',result='PENDING'); active[a['id']]=a; persist()
+        alert_id=request.args.get('elite_id')
+        source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
+        if alert_id and not source: return jsonify(error='Elite alert expired'),409
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
+        if source: a.update(elite_id=alert_id,signal_direction=source['direction'])
+        active[a['id']]=a; persist()
         return jsonify(a)
 @app.route('/api/v6/tracker')
 def tracker():
@@ -193,18 +199,19 @@ def tracker():
     settle()
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
-        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':{'accuracy':None}},elite_duration='AUTO')
+        en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
+        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
-        for k in stats: stats[k]=0
+        for k in stats: stats[k]=0; elite_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/v7/reset',methods=['POST'])
 def reset():
     with lock:
-        for k in stats:stats[k]=0
+        for k in stats:stats[k]=0; elite_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/diagnostics')
