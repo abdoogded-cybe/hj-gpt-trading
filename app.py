@@ -1,423 +1,181 @@
-import os
-import json
-import time
-import math
-import threading
+import os, time, math, json, threading, uuid
+from collections import deque
 import requests
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, jsonify, send_from_directory, request
+app=Flask(__name__)
+KEY=os.environ.get('OTCHARTS_API_KEY','').strip()
+HEADERS={'Authorization':'Bearer '+KEY}
+SYMBOLS=['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc']
+FRAMES={15:(5,15),30:(15,30),60:(60,),120:(60,120),180:(60,180),300:(60,300)}
+TFS=(5,15,30,60,120,180,300)
+lock=threading.RLock(); started=False; state='CONNECTING'
+prices={}; ticks={s:deque(maxlen=20000) for s in SYMBOLS}
+cache={s:{f:{} for f in TFS} for s in SYMBOLS}
+alerts=deque(maxlen=100); history=deque(maxlen=500); last={}; stats={'CORRECT':0,'INCORRECT':0,'TIE':0,'INVALID':0}
+status={s:'PENDING' for s in SYMBOLS}
 
-app = Flask(__name__)
-API_KEY = os.environ.get('OTCHARTS_API_KEY', '').strip()
-SYMBOLS = ['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc']
-HEADERS = {'Authorization': 'Bearer ' + API_KEY}
-lock = threading.Lock()
-start_lock = threading.Lock()
-started = False
-prices = {}
-bars = {s: {} for s in SYMBOLS}
-history_status = {s: 'PENDING' for s in SYMBOLS}
-attempts = {}
-state = 'CONNECTING'
-
-def status(value):
-    global state
+def ingest(s,p,t):
     with lock:
-        state = value
-        if value != 'CONNECTED':
-            prices.clear()
+        prices[s]={'price':p,'received_at':t}; ticks[s].append({'time':t,'price':p})
+        for f in (5,15,30,60):
+            k=int(t//f)*f; c=cache[s][f].get(k)
+            if c is None: cache[s][f][k]=[p,p,p,p,t,t,1,0]
+            else:
+                c[1]=max(c[1],p); c[2]=min(c[2],p); c[3]=p
+                c[7]=max(c[7],t-c[5]); c[5]=t; c[6]+=1
+            for old in list(cache[s][f]):
+                if old<k-180*f: del cache[s][f][old]
 
-def closes(symbol, minute):
-    result = []
-    for t in range(minute-1, minute-151, -1):
-        if t not in bars[symbol]:
-            break
-        result.append(bars[symbol][t])
-    return result[::-1]
-
-def load_history(symbol):
-    try:
-        r = requests.get('https://otcharts.com/v1/candles', headers=HEADERS,
-            params={'venue':'otc','symbol':symbol,'tf':60,'limit':150}, timeout=(10,20))
-        r.raise_for_status()
-        current = int(time.time()//60)
-        rows = {}
-        for c in r.json()['candles']:
-            stamp = int(c['time'])-7200
-            price = float(c['close'])
-            if stamp%60 == 0 and current-160 <= stamp//60 < current and math.isfinite(price) and price>0 and c.get('closed') is not False:
-                rows[stamp//60] = price
-        with lock:
-            bars[symbol].update(rows)
-            history_status[symbol] = 'OK' if len(closes(symbol,current))>=60 else 'INSUFFICIENT_HISTORY'
-    except Exception as e:
-        code = getattr(getattr(e,'response',None),'status_code',None)
-        with lock:
-            history_status[symbol] = 'HTTP '+str(code) if code else type(e).__name__
-            if code == 429:
-                attempts[symbol] = time.time()+600
-
-def history_worker():
+def stream():
+    global state
+    delay=5
     while True:
-        for symbol in SYMBOLS:
-            now = time.time()
-            with lock:
-                current = int(now//60)
-                needed = len(closes(symbol,current))<60 and now-attempts.get(symbol,0)>=300
-                if needed:
-                    attempts[symbol] = now
-                    history_status[symbol] = 'LOADING'
-            if needed:
-                load_history(symbol)
+        try:
+            with lock: state='CONNECTING'; prices.clear()
+            with requests.get('https://otcharts.com/v1/stream',headers={**HEADERS,'Accept':'text/event-stream','Accept-Encoding':'identity'},params={'venue':'otc','symbol':','.join(SYMBOLS)},stream=True,timeout=(15,90)) as r:
+                if r.status_code in (401,403):
+                    with lock: state='AUTH_ERROR'
+                    return
+                if r.status_code==429:
+                    with lock: state='RATE_LIMITED'
+                    time.sleep(120); continue
+                r.raise_for_status(); lines=[]
+                for raw in r.iter_lines(chunk_size=1):
+                    line=raw.decode('utf-8',errors='replace').rstrip('\r')
+                    if line.startswith('data:'): lines.append(line[5:].strip())
+                    elif not line and lines:
+                        try:
+                            d=json.loads('\n'.join(lines)); s=str(d['symbol']).upper()
+                            for ch in '/-_ ': s=s.replace(ch,'')
+                            if s.endswith('OTC'): s=s[:-3]
+                            s+='_otc'; p=float(d['price'])
+                            if s in SYMBOLS and math.isfinite(p) and p>0:
+                                ingest(s,p,time.time())
+                                with lock: state='CONNECTED'
+                                delay=5
+                        except (ValueError,TypeError,KeyError): pass
+                        finally: lines=[]
+                    if sum(map(len,lines))>1048576: raise ValueError('SSE buffer')
+                raise ConnectionError('stream closed')
+        except Exception as e:
+            print('stream:',type(e).__name__,flush=True)
+            with lock: state='RECONNECTING'; prices.clear()
+            time.sleep(delay); delay=min(120,delay*2)
+
+def load(s):
+    # V6 used a fixed -7200 offset. Require explicit configuration if provider timestamps need adjustment.
+    offset=int(os.getenv('OTCHARTS_TIME_OFFSET_SECONDS','0'))
+    now=time.time(); loaded={}
+    try:
+        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':60,'limit':150},timeout=(10,20)); r.raise_for_status()
+        for c in r.json()['candles']:
+            try:
+                k=int(c['time'])+offset; o,h,l,p=[float(c[x]) for x in ('open','high','low','close')]
+                if k%60==0 and now-160*60<=k and k+60<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
+                    loaded[k]=[o,h,l,p,k,k+60,2,0]
+            except (ValueError,KeyError,TypeError): continue
+        with lock:
+            cache[s][60].update(loaded); status[s]='OK' if loaded else 'NO_VALID_OHLC'
+    except Exception as e:
+        with lock: status[s]=str(getattr(getattr(e,'response',None),'status_code',None) or type(e).__name__)
+
+def historical():
+    while True:
+        for s in SYMBOLS: load(s)
+        time.sleep(300)
+
+def closed(s,f,now):
+    # Only complete, contiguous bars; no synthetic flat candles.
+    source=cache[s][f if f<=60 else 60]; step=f if f<=60 else 60
+    k=int(now//f)*f-f; out=[]
+    for _ in range(60):
+        g=[source.get(i) for i in range(k,k+f,step)]
+        if any(c is None for c in g): break
+        if any(c[6]<2 or c[4]-i>2 or i+step-c[5]>2 or c[7]>2 for i,c in zip(range(k,k+f,step),g)): break
+        out.append((g[0][0],max(c[1] for c in g),min(c[2] for c in g),g[-1][3])); k-=f
+    return out[::-1]
+
+def ema(values,n):
+    a=values[0]
+    for v in values[1:]: a+=2/(n+1)*(v-a)
+    return a
+
+def votes(b):
+    c=[x[3] for x in b]; o,h,l,p=b[-1]
+    sign=lambda x:int(x>0)-int(x<0)
+    return {'trend':sign(ema(c,5)-ema(c,12)), 'momentum':sign(c[-1]-c[-4]), 'price_action':sign(p-o) if h>l and abs(p-o)/(h-l)>=.6 else 0,'breakout':1 if p>max(x[1] for x in b[-6:-1]) else -1 if p<min(x[2] for x in b[-6:-1]) else 0}
+
+def analyze(s,d,now):
+    frames=FRAMES[d]
+    with lock:
+        bs=[closed(s,f,now) for f in frames]; tick=prices.get(s); live=state=='CONNECTED'
+    result={'duration':d,'frames':frames,'counts':[len(b) for b in bs],'direction':'WAIT','elite_candidate':False,'mode':'DEMO'}
+    if not live or not tick or not 0<=now-tick['received_at']<=2 or min(map(len,bs))<15: return dict(result,reason='Waiting for fresh contiguous candles')
+    v={str(f):votes(b) for f,b in zip(frames,bs)}; allv=[x for q in v.values() for x in q.values()]; buy=allv.count(1); sell=allv.count(-1); n=len(allv)
+    direction='BUY' if buy>=math.ceil(n*.75) and not sell else 'SELL' if sell>=math.ceil(n*.75) and not buy else 'WAIT'
+    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,elite_candidate=direction!='WAIT' and max(buy,sell)==n,reason='Experimental agreement, not win probability')
+
+def monitor():
+    while True:
+        try:
+            now=time.time()
+            for s in SYMBOLS:
+                candidates=[analyze(s,d,now) for d in FRAMES]; candidates=[r for r in candidates if r['elite_candidate']]
+                if not candidates or len({r['direction'] for r in candidates})!=1: continue
+                r=max(candidates,key=lambda x:(len(x['frames']),x['duration']))
+                with lock:
+                    k=(s,r['direction']); tick=prices.get(s)
+                    if not tick or time.time()-tick['received_at']>2 or now-last.get(k,0)<max(60,r['duration']): continue
+                    last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a); history.appendleft(a)
+        except Exception as e: print('monitor:',type(e).__name__,flush=True)
         time.sleep(5)
 
-def process_event(event,payload):
-    try:
-        data = json.loads(payload)
-        if not isinstance(data,dict): return
-        raw = str(data['symbol']).upper()
-        for char in ['/', '-', '_', ' ']: raw = raw.replace(char,'')
-        if raw.endswith('OTC'): raw = raw[:-3]
-        symbol = raw+'_otc'
-        price = float(data['price'])
-        if symbol not in SYMBOLS or not math.isfinite(price) or price<=0: return
-    except (ValueError,KeyError,TypeError): return
-    global state
-    now = time.time()
-    minute = int(now//60)
+def ensure():
+    global started,state
     with lock:
-        previous = prices.get(symbol)
-        if previous and int(previous['received_at']//60)==minute-1 and minute*60-previous['received_at']<=10:
-            bars[symbol].setdefault(minute-1,previous['price'])
-        prices[symbol] = {'price':price,'received_at':now}
-        state = 'CONNECTED'
-        for t in list(bars[symbol]):
-            if t<minute-160: del bars[symbol][t]
-
-def stream_market():
-    delay = 15
-    while True:
-        try:
-            status('CONNECTING')
-            with requests.get('https://otcharts.com/v1/stream',headers={**HEADERS,'Accept':'text/event-stream','Accept-Encoding':'identity'},params={'venue':'otc','symbol':','.join(SYMBOLS)},stream=True,timeout=(15,90)) as response:
-                if response.status_code in (401,403):
-                    status('AUTH_ERROR'); return
-                if response.status_code==429:
-                    status('RATE_LIMITED')
-                    try: wait=max(120,int(response.headers.get('Retry-After','120')))
-                    except ValueError: wait=300
-                    response.close(); time.sleep(wait); continue
-                response.raise_for_status()
-                event=''; lines=[]; size=0
-                for raw in response.iter_lines(chunk_size=1):
-                    line=raw.decode('utf-8',errors='replace').rstrip('\r')
-                    if line.startswith('event:'): event=line[6:].strip()
-                    elif line.startswith('data:'):
-                        value=line[5:].strip(); size+=len(value)
-                        if size>1048576: raise ValueError('SSE buffer limit')
-                        lines.append(value)
-                    elif line=='':
-                        if lines: process_event(event,'\n'.join(lines)); delay=15
-                        event=''; lines=[]; size=0
-                raise ConnectionError('Stream closed')
-        except Exception as e:
-            print('Stream error:',type(e).__name__,flush=True)
-            status('RECONNECTING'); time.sleep(delay); delay=min(delay*2,300)
-
-def ensure_started():
-    global started
-    with start_lock:
-        if started: return
+        if started:return
         started=True
-        if not API_KEY:
-            status('AUTH_ERROR'); return
-        threading.Thread(target=stream_market,daemon=True).start()
-        threading.Thread(target=history_worker,daemon=True).start()
+        if not KEY: state='AUTH_ERROR'; return
+        for f in (stream,historical,monitor): threading.Thread(target=f,daemon=True).start()
 
 @app.route('/')
-def trading_interface():
-    ensure_started()
-    return send_from_directory(app.root_path,'index.html',max_age=0)
-
+def home():
+    ensure(); return send_from_directory(app.root_path,'index.html',max_age=0)
 @app.route('/api/prices')
-def market_prices():
-    ensure_started()
-    now=time.time()
+def market():
+    ensure(); now=time.time()
     with lock:
-        live={s:dict(x) for s,x in prices.items() if 0<=now-x['received_at']<15}
-        candles={s:closes(s,int(now//60)) for s in SYMBOLS}
-        current=state
-        histories=dict(history_status)
-    if current=='CONNECTED' and not live: current='WAITING_FOR_TICKS'
-    return jsonify({'bot':'HJ GPT Trading','version':'FAST-SCAN-4','mode':'DEMO','status':current,'prices':live,'candles':candles,'history_status':histories}),200,{'Cache-Control':'no-store'}
-@app.route('/api/diagnostics')
-def diagnostics():
-    now = time.time()
-    with lock:
-        result = {}
-        for symbol in SYMBOLS:
-            tick = prices.get(symbol)
-            age = round(now - tick['received_at'], 3) if tick else None
-
-            result[symbol] = {
-                'price': tick['price'] if tick else None,
-                'data_age_seconds': age,
-                'fresh': age is not None and 0 <= age < 3,
-                'historical_candles': len(
-                    closes(symbol, int(now // 60))
-                )
-            }
-
-    return jsonify({
-        'provider': 'OTCharts',
-        'server_time': now,
-        'symbols': result
-    })
-from collections import deque
-
-tick_history = {
-    symbol: deque(maxlen=20000)
-    for symbol in SYMBOLS
-}
-
-original_process_event = process_event
-
-def process_event(event, payload):
-    original_process_event(event, payload)
-
-    with lock:
-        for symbol, tick in prices.items():
-            stamp = tick['received_at']
-            records = tick_history[symbol]
-
-            if not records or stamp > records[-1]['time']:
-                records.append({
-                    'time': stamp,
-                    'price': tick['price']
-                })
-
-@app.route('/api/ticks')
-def get_ticks():
-    ensure_started()
-
-    with lock:
-        result = {
-            symbol: {
-                'count': len(records),
-                'latest': list(records)[-10:]
-            }
-            for symbol, records in tick_history.items()
-        }
-
-    return jsonify(result)
-def build_short_candles(records, tf):
-    candles = {}
-    now = time.time()
-
-    for tick in records:
-        stamp = int(tick['time'] // tf) * tf
-        price = tick['price']
-
-        if stamp not in candles:
-            candles[stamp] = {
-                'time': stamp,
-                'open': price,
-                'high': price,
-                'low': price,
-                'close': price,
-                'ticks': 1
-            }
-        else:
-            c = candles[stamp]
-            c['high'] = max(c['high'], price)
-            c['low'] = min(c['low'], price)
-            c['close'] = price
-            c['ticks'] += 1
-
-    return [
-        c for stamp, c in sorted(candles.items())
-        if stamp + tf <= now
-        and c['ticks'] >= 2
-    ][-150:]
-
-
-@app.route('/api/short-candles')
-def short_candles():
-    ensure_started()
-
-    with lock:
-        snapshots = {
-            s: list(tick_history[s])
-            for s in SYMBOLS
-        }
-
-    result = {}
-
-    for symbol, records in snapshots.items():
-        result[symbol] = {}
-
-        for tf in (5, 15, 30, 60):
-            candles = build_short_candles(records, tf)
-
-            result[symbol][str(tf)] = {
-                'count': len(candles),
-                'candles': candles
-            }
-
-    return jsonify(result)
-# V6 experimental analysis engine
-V6_FRAMES = {15: (5, 15), 60: (15, 30), 180: (30, 60), 300: (60, 120)}
-
-def v6_bars(records, tf, now):
-    groups = {}
-    for tick in records:
-        t, p = tick['time'], tick['price']
-        if not math.isfinite(t) or not math.isfinite(p) or p <= 0:
-            continue
-        start = int(t // tf) * tf
-        if start + tf <= now:
-            groups.setdefault(start, []).append((t, p))
-    result = []
-    start = int(now // tf) * tf - tf
-    for _ in range(60):
-        g = groups.get(start, [])
-        if len(g) < 2 or g[0][0] - start > 2 or start + tf - g[-1][0] > 2 or any(b[0]-a[0] > 2 for a,b in zip(g,g[1:])):
-            break
-        p = [x[1] for x in g]
-        result.append((p[0], max(p), min(p), p[-1]))
-        start -= tf
-    return result[::-1]
-
-def v6_ema(values, n):
-    x = values[0]
-    for p in values[1:]:
-        x += 2/(n+1)*(p-x)
-    return x
-
-def v6_votes(bars):
-    c = [b[3] for b in bars]
-    def sign(x): return int(x > 0) - int(x < 0)
-    trend = sign(v6_ema(c, 5)-v6_ema(c, 12))
-    momentum = sign(c[-1]-c[-4])
-    o,h,l,p = bars[-1]
-    action = sign(p-o) if h>l and abs(p-o)/(h-l)>=0.6 else 0
-    breakout = 1 if p>max(b[1] for b in bars[-6:-1]) else -1 if p<min(b[2] for b in bars[-6:-1]) else 0
-    return {'trend':trend,'momentum':momentum,'price_action':action,'breakout':breakout}
-
-def v6_analyze(records, duration, now):
-    frames = V6_FRAMES[duration]
-    bars = [v6_bars(records, tf, now) for tf in frames]
-    base = {'duration':duration,'frames':frames,'counts':[len(b) for b in bars], 'direction':'WAIT','elite_candidate':False,'mode':'DEMO'}
-    if not records or not 0 <= now-records[-1]['time'] <= 2 or min(map(len,bars))<15:
-        return {**base,'reason':'Insufficient fresh, contiguous candles'}
-    a,b = map(v6_votes,bars)
-    votes = list(a.values())+list(b.values())
-    buy,sell = votes.count(1),votes.count(-1)
-    direction = 'BUY' if buy>=6 and sell==0 else 'SELL' if sell>=6 and buy==0 else 'WAIT'
-    # Agreement is a rule score, not a probability.
-    return {**base,'direction':direction,'buy':buy,'sell':sell,'score':round(100*max(buy,sell)/8), 'votes':{str(frames[0]):a,str(frames[1]):b},'elite_candidate':direction!='WAIT' and max(buy,sell)==8,'reason':'Experimental rule agreement'}
-
-@app.route('/api/v6/scan/<symbol>/<int:duration>')
-def v6_scan(symbol, duration):
-    if symbol not in SYMBOLS or duration not in V6_FRAMES:
-        return jsonify({'error':'Unsupported symbol or duration'}),400
-    ensure_started()
-    with lock:
-        records = list(tick_history[symbol])
-        connected_now = state == 'CONNECTED'
-    if not connected_now:
-        return jsonify({'direction':'WAIT','elite_candidate':False,'reason':'Disconnected','mode':'DEMO'})
-    return jsonify(v6_analyze(records,duration,time.time())),200,{'Cache-Control':'no-store'}
-# V6 demo tracking and automatic elite monitoring
-import uuid
-from flask import request
-
-v6_lock = threading.Lock()
-v6_active = {}
-v6_history = deque(maxlen=500)
-v6_last = {}
-v6_worker_started = False
-
-def v6_settle(t, records, now):
-    if now < t['deadline']:
-        return None
-    before = next((x for x in reversed(records) if x['time'] <= t['deadline']), None)
-    after = next((x for x in records if x['time'] >= t['deadline']), None)
-    if before and after and t['deadline']-before['time'] <= 1.5 and after['time']-t['deadline'] <= 1.5:
-        p = before['price']
-        outcome = 'TIE' if p == t['entry'] else 'CORRECT' if (p > t['entry']) == (t['direction'] == 'BUY') else 'INCORRECT'
-        return {'result': outcome, 'exit': p, 'exit_time': before['time']}
-    if now > t['deadline'] + 2:
-        return {'result':'INVALID','exit':None,'exit_time':None}
-    return None
-
-def v6_record(symbol, duration, result, tick, kind, now):
-    if result.get('direction') not in ('BUY','SELL') or not tick or not 0 <= now-tick['time'] <= 1:
-        return None
-    key = (symbol, duration, kind)
-    with v6_lock:
-        if now-v6_last.get(key, 0) < (duration if kind == 'ELITE' else 5) or len(v6_active) >= 100:
-            return None
-        t = {'id':uuid.uuid4().hex,'asset':symbol,'duration':duration,'direction':result['direction'],'kind':kind,'entry':tick['price'],'entry_time':tick['time'],'deadline':now+duration,'started':now,'score':result.get('score')}
-        v6_active[t['id']] = t
-        v6_last[key] = now
-        return dict(t)
-
-def v6_tracking_loop():
-    last_scan = 0
-    while True:
-        try:
-            with lock:
-                snapshots = {s:list(tick_history[s]) for s in SYMBOLS}
-                live = state == 'CONNECTED'
-            now = time.time()
-            with v6_lock:
-                for key,t in list(v6_active.items()):
-                    result = v6_settle(t,snapshots[t['asset']],now)
-                    if result is not None:
-                        v6_history.appendleft({**t,**result})
-                        del v6_active[key]
-            if live and now-last_scan >= 5:
-                last_scan = now
-                for symbol,records in snapshots.items():
-                    if not records: continue
-                    result = v6_analyze(records,15,now)
-                    if result.get('elite_candidate'):
-                        v6_record(symbol,15,result,records[-1],'ELITE',time.time())
-        except Exception as e:
-            print('V6 tracker:',type(e).__name__,flush=True)
-        time.sleep(0.5)
-
-def v6_start_tracker():
-    global v6_worker_started
-    ensure_started()
-    with v6_lock:
-        if not v6_worker_started:
-            v6_worker_started = True
-            threading.Thread(target=v6_tracking_loop,daemon=True).start()
-
-@app.route('/api/v6/demo/<symbol>/<int:duration>',methods=['POST'])
-def v6_demo_scan(symbol,duration):
-    if symbol not in SYMBOLS or duration not in V6_FRAMES:
-        return jsonify({'error':'Unsupported symbol or duration'}),400
-    v6_start_tracker()
-    with lock:
-        records = list(tick_history[symbol])
-        live = state == 'CONNECTED'
-    now = time.time()
-    result = v6_analyze(records,duration,now) if live else {'direction':'WAIT','reason':'Disconnected','mode':'DEMO'}
-    result['recorded'] = v6_record(symbol,duration,result,records[-1] if records else None,'MANUAL',now)
-    return jsonify(result)
-
+        live={s:p for s,p in prices.items() if now-p['received_at']<15}
+        return jsonify(bot='HJ GPT Trading',version='V7',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
+@app.route('/api/v6/scan/<s>/<int:d>')
+@app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
+def scan(s,d):
+    ensure()
+    if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
+    return jsonify(analyze(s,d,time.time()))
 @app.route('/api/v6/tracker')
-def v6_tracker():
-    v6_start_tracker()
-    with v6_lock:
-        active = list(v6_active.values())
-        history = list(v6_history)
-    stats = {}
-    for kind in ('MANUAL','ELITE'):
-        counts = {r:sum(t['kind']==kind and t['result']==r for t in history) for r in ('CORRECT','INCORRECT','TIE','INVALID')}
-        n = counts['CORRECT']+counts['INCORRECT']
-        counts['accuracy'] = round(100*counts['CORRECT']/n,1) if n else None
-        stats[kind] = counts
-    return jsonify({'mode':'DEMO','elite_duration':15,'active':active,'history':history,'stats':stats,'server_time':time.time()}),200,{'Cache-Control':'no-store'}
+def tracker():
+    ensure(); now=time.time()
+    with lock:return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=[],history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=None),'ELITE':dict(stats,accuracy=None)},elite_duration='AUTO')
+@app.route('/api/v7/clear',methods=['POST'])
+def clear():
+    with lock:history.clear()
+    return jsonify(ok=True)
+@app.route('/api/v7/reset',methods=['POST'])
+def reset():
+    with lock:
+        for k in stats:stats[k]=0
+    return jsonify(ok=True)
+@app.route('/api/diagnostics')
+def diag():
+    ensure(); now=time.time()
+    with lock:return jsonify(provider='OTCharts',server_time=now,symbols={s:{'data_age_seconds':now-prices[s]['received_at'] if s in prices else None,'frames':{f:len(closed(s,f,now)) for f in TFS},'history_status':status[s]} for s in SYMBOLS})
+@app.route('/api/ticks')
+def tick_api():
+    ensure()
+    with lock:return jsonify({s:{'count':len(ticks[s]),'latest':list(ticks[s])[-10:]} for s in SYMBOLS})
+@app.route('/api/short-candles')
+def short_api():
+    ensure(); now=time.time()
+    with lock:return jsonify({s:{str(f):{'count':len(closed(s,f,now)),'candles':[dict(zip(('open','high','low','close'),b)) for b in closed(s,f,now)]} for f in TFS} for s in SYMBOLS})
+if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','10000')))
