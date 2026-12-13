@@ -971,3 +971,117 @@ $('btn').disabled=
 </script>
 </body>
 </html>
+<script>
+async function scanV6() {
+    const asset = $('asset').value;
+    const duration = Number($('duration').value);
+
+    try {
+        const response = await fetch(
+            '/api/v6/scan/' + asset + '/' + duration,
+            {cache: 'no-store'}
+        );
+
+        if (!response.ok) {
+            throw new Error('HTTP ' + response.status);
+        }
+
+        const data = await response.json();
+
+        if ($('asset').value !== asset ||
+            Number($('duration').value) !== duration) {
+            return;
+        }
+
+        const votes = Object.entries(data.votes || {})
+            .flatMap(([tf, values]) =>
+                Object.entries(values).map(([name, value]) =>
+                    [name + ' / ' + tf + 's', value]
+                )
+            );
+
+        scan = {
+            asset,
+            direction: data.direction,
+            buy: data.buy || 0,
+            sell: data.sell || 0,
+            votes,
+            note: data.reason || 'V6 DEMO'
+        };
+
+        display(
+            data.direction,
+            data.direction === 'BUY' ? '#22c55e' :
+            data.direction === 'SELL' ? '#ef4444' :
+            '#facc15'
+        );
+
+        renderV6Indicators();
+
+    } catch (error) {
+        display('ERROR', '#ef4444');
+        $('scanNote').textContent = error.message;
+    }
+}
+
+function renderV6Indicators() {
+    if (!scan || scan.asset !== $('asset').value) return;
+
+    const total = scan.votes.length;
+    const score = total
+        ? Math.round(100 * Math.max(scan.buy, scan.sell) / total)
+        : 0;
+
+    $('buyCount').textContent = scan.buy;
+    $('sellCount').textContent = scan.sell;
+    $('neutralCount').textContent =
+        total - scan.buy - scan.sell;
+
+    $('agreement').textContent = total ? score + '%' : '—';
+    $('agreementBar').style.width = score + '%';
+
+    $('indicators').replaceChildren();
+
+    for (const [name, value] of scan.votes) {
+        const row = document.createElement('div');
+        row.className = 'indicator';
+
+        const label = document.createElement('span');
+        label.textContent = name;
+
+        const status = document.createElement('b');
+
+        status.textContent =
+            value === 1 ? 'BUY' :
+            value === -1 ? 'SELL' : 'NEUTRAL';
+
+        status.className =
+            value === 1 ? 'green' :
+            value === -1 ? 'red' : 'neutral';
+
+        row.append(label, status);
+        $('indicators').appendChild(row);
+    }
+
+    $('scanNote').textContent =
+        scan.note + ' | DEMO ONLY';
+}
+
+const oldRenderV5 = render;
+
+render = function () {
+    oldRenderV5();
+    renderV6Indicators();
+};
+
+ready = function (s) {
+    return fresh(s);
+};
+
+$('btn').onclick = scanV6;
+
+document.querySelector('.sub').textContent =
+    'V6 SMART ANALYSIS ENGINE / DEMO';
+
+render();
+</script>
