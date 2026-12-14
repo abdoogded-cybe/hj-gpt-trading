@@ -20,15 +20,16 @@ HISTORY_STORE=os.getenv('HJ_CANDLE_STORE','candle_cache.json')
 history_pause_until=0
 active={}
 elite_stats={k:0 for k in stats}
+auto_stats={k:0 for k in stats}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
-        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats},f)
+        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats},f)
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
-    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{}))
+    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{}))
 except (OSError,ValueError,TypeError): pass
 
 def settle():
@@ -40,7 +41,7 @@ def settle():
             if tick is None and now<a['deadline']+5: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
-            a.update(result=result,exit=p); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else stats)[result]+=1; del active[ident]; persist()
+            a.update(result=result,exit=p); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else stats)[result]+=1; del active[ident]; persist()
 
 
 def ingest(s,p,t):
@@ -271,6 +272,28 @@ def analyze(s,d,now):
     reason=('Experimental '+ '+'.join(chosen)+' | not win probability') if direction!='WAIT' else ('Conflicting strategies' if len(directions)>1 else ('No strategy confirmed | '+', '.join(sorted(set(filters))) if filters else 'No strategy confirmed'))
     return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
+def analyze_basic(s,d,now):
+    r=analyze(s,d,now)
+    if r['direction']!='WAIT' or not r.get('features'): return r
+    buy,sell=r['buy'],r['sell']
+    direction='BUY' if buy>=8 and buy-sell>=6 else 'SELL' if sell>=8 and sell-buy>=6 else 'WAIT'
+    fs=list(r['features'].values())
+    if any(x['adx']<20 or x['atr_pct']<=0 or abs(x['band_z'])>2.5 or (direction=='BUY' and x['rsi']>=72) or (direction=='SELL' and x['rsi']<=28) for x in fs): return r
+    if direction!='WAIT' and r.get('strategies',{}).get('REVERSAL','WAIT')=='WAIT' and r.get('strategies',{}).get('RANGE','WAIT')=='WAIT':
+        r.update(direction=direction,selected_strategies=['BASIC_TREND_TEST'],reason='Experimental majority trend',elite_candidate=False)
+    return r
+
+def open_auto_demo(s,d,first,second):
+    now=time.time()
+    with lock:
+        tick=prices.get(s)
+        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2: return
+        if any(a['kind']=='AUTO' and a['asset']==s for a in active.values()): return
+        if first['direction']!=second['direction'] or second['direction'] not in ('BUY','SELL'): return
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=now,deadline=now+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'])
+        active[a['id']]=a; persist()
+        return a
+
 def monitor():
     while True:
         try:
@@ -308,17 +331,20 @@ def market():
 def scan(s,d):
     ensure()
     if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
-    first=analyze(s,d,time.time())
+    first=analyze_basic(s,d,time.time())
     with lock:
         before=prices.get(s,{}).get('received_at',0)
     time.sleep(1)
-    second=analyze(s,d,time.time())
+    second=analyze_basic(s,d,time.time())
     with lock:
         after=prices.get(s,{}).get('received_at',0)
     confirmed=after>before and first['direction']==second['direction'] and second['direction']!='WAIT' and bool(set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[])))
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
         second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason='Double scan not confirmed: '+second['reason'])
+    if confirmed and request.args.get('auto_demo')=='1':
+        a=open_auto_demo(s,d,first,second)
+        second['auto_demo_opened']=bool(a)
     return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
@@ -343,18 +369,18 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
-        for k in stats: stats[k]=0; elite_stats[k]=0
+        for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/v7/reset',methods=['POST'])
 def reset():
     with lock:
-        for k in stats:stats[k]=0; elite_stats[k]=0
+        for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/diagnostics')
