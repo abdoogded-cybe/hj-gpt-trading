@@ -218,6 +218,32 @@ def votes(x):
     sign=lambda v:int(v>0)-int(v<0)
     return {'trend':sign(x['ema_gap']), 'momentum':sign(x['macd_hist']), 'rsi':1 if 52<x['rsi']<72 else -1 if 28<x['rsi']<48 else 0, 'roc':sign(x['roc']), 'price_action':sign(x['body']) if abs(x['body'])>=.5 else 0, 'structure':x['structure']}
 
+def experimental_strategies(bs, fs, trend):
+    # Closed candles only. Research labels, not probabilities or broker orders.
+    short, long = bs
+    x, y = list(fs.values())
+    prev = features(short[:-1])
+    o,h,l,p = short[-1]
+    result={'TREND':trend,'REVERSAL':'WAIT','RANGE':'WAIT'}
+    if min(x['atr_pct'],y['atr_pct'])<=0:
+        return result
+    # Reversal: prior excursion and re-entry with improving momentum.
+    if max(x['adx'],y['adx'])<30:
+        if prev['band_z']<=-2 and prev['rsi']<=35 and x['band_z']>-2 and x['rsi']>prev['rsi'] and x['macd_hist']>prev['macd_hist'] and x['body']>=0.35 and y['band_z']<0:
+            result['REVERSAL']='BUY'
+        elif prev['band_z']>=2 and prev['rsi']>=65 and x['band_z']<2 and x['rsi']<prev['rsi'] and x['macd_hist']<prev['macd_hist'] and x['body']<=-0.35 and y['band_z']>0:
+            result['REVERSAL']='SELL'
+    # Range: rejection of recent boundary in weak-trend conditions.
+    lo=min(b[2] for b in short[-21:-1]); hi=max(b[1] for b in short[-21:-1])
+    width=hi-lo
+    if max(x['adx'],y['adx'])<20 and width>0 and width>=3*x['atr_pct']*p:
+        pos=(p-lo)/width
+        if l<=lo+0.15*width and 0<=pos<=0.35 and p>o and x['rsi']>prev['rsi'] and y['band_z']<=0:
+            result['RANGE']='BUY'
+        elif h>=hi-0.15*width and 0.65<=pos<=1 and p<o and x['rsi']<prev['rsi'] and y['band_z']>=0:
+            result['RANGE']='SELL'
+    return result
+
 def analyze(s,d,now):
     frames=FRAMES[d]
     with lock:
@@ -237,7 +263,13 @@ def analyze(s,d,now):
         if direction=='BUY' and x['rsi']>=72 or direction=='SELL' and x['rsi']<=28: filters.append('Extended RSI')
     if filters: direction='WAIT'
     elite=direction!='WAIT' and max(buy,sell)>=math.ceil(n*.83) and all(x['adx']>=25 for x in fs.values())
-    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,reason=', '.join(sorted(set(filters))) if filters else 'V8 experimental agreement, not win probability')
+    strategies=experimental_strategies(bs,fs,direction)
+    chosen=[k for k,value in strategies.items() if value!='WAIT']
+    directions={strategies[k] for k in chosen}
+    direction=next(iter(directions)) if len(directions)==1 else 'WAIT'
+    elite=elite and direction==strategies['TREND'] and direction!='WAIT'
+    reason=('Experimental '+ '+'.join(chosen)+' | not win probability') if direction!='WAIT' else ('Conflicting strategies' if len(directions)>1 else ('No strategy confirmed | '+', '.join(sorted(set(filters))) if filters else 'No strategy confirmed'))
+    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
 def monitor():
     while True:
@@ -283,10 +315,10 @@ def scan(s,d):
     second=analyze(s,d,time.time())
     with lock:
         after=prices.get(s,{}).get('received_at',0)
-    confirmed=after>before and first['direction']==second['direction'] and second['direction']!='WAIT'
+    confirmed=after>before and first['direction']==second['direction'] and second['direction']!='WAIT' and bool(set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[])))
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
-        second.update(direction='WAIT',elite_candidate=False,reason='Double scan not confirmed: '+second['reason'])
+        second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason='Double scan not confirmed: '+second['reason'])
     return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
@@ -300,7 +332,7 @@ def demo(s,d):
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
         snapshot=analyze(s,d,now)
-        a.update(analysis=snapshot,entry_received_at=tick['received_at'])
+        a.update(analysis=snapshot,entry_received_at=tick['received_at'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
         if source: a.update(elite_id=alert_id,signal_direction=source['direction'],elite_analysis=source)
         active[a['id']]=a; persist()
         return jsonify(a)
