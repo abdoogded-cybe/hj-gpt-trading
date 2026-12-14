@@ -86,26 +86,26 @@ def stream():
             with lock: state='RECONNECTING'; prices.clear()
             time.sleep(delay); delay=min(120,delay*2)
 
-def load(s):
+def load(s, frame=60):
     # V6 used a fixed -7200 offset. Require explicit configuration if provider timestamps need adjustment.
     offset=int(os.getenv('OTCHARTS_TIME_OFFSET_SECONDS','0'))
     now=time.time(); loaded={}
     try:
-        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':60,'limit':150},timeout=(10,20)); r.raise_for_status()
+        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':150},timeout=(10,20)); r.raise_for_status()
         for c in r.json()['candles']:
             try:
                 k=int(c['time'])+offset; o,h,l,p=[float(c[x]) for x in ('open','high','low','close')]
-                if k%60==0 and now-160*60<=k and k+60<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
-                    loaded[k]=[o,h,l,p,k,k+60,2,0]
+                if k%frame==0 and now-160*frame<=k and k+frame<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
+                    loaded[k]=[o,h,l,p,k,k+frame,2,0]
             except (ValueError,KeyError,TypeError): continue
         with lock:
-            cache[s][60].update(loaded); status[s]='OK' if loaded else 'NO_VALID_OHLC'
+            cache[s][frame].update(loaded); status[s]=('OK' if loaded else 'NO_VALID_OHLC') if frame==60 else status[s]
     except Exception as e:
         with lock: status[s]=str(getattr(getattr(e,'response',None),'status_code',None) or type(e).__name__)
 
 def historical():
     while True:
-        workers=[threading.Thread(target=load,args=(s,),daemon=True) for s in SYMBOLS]
+        workers=[threading.Thread(target=load,args=(s,f),daemon=True) for s in SYMBOLS for f in (5,15,30,60)]
         for w in workers: w.start()
         for w in workers: w.join()
         time.sleep(300)
@@ -216,7 +216,18 @@ def market():
 def scan(s,d):
     ensure()
     if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
-    return jsonify(analyze(s,d,time.time()))
+    first=analyze(s,d,time.time())
+    with lock:
+        before=prices.get(s,{}).get('received_at',0)
+    time.sleep(1)
+    second=analyze(s,d,time.time())
+    with lock:
+        after=prices.get(s,{}).get('received_at',0)
+    confirmed=after>before and first['direction']==second['direction'] and second['direction']!='WAIT'
+    second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
+    if not confirmed:
+        second.update(direction='WAIT',elite_candidate=False,reason='Double scan not confirmed: '+second['reason'])
+    return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
     ensure(); direction=request.args.get('direction','').upper(); now=time.time()
