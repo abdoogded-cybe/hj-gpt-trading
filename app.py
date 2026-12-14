@@ -100,17 +100,34 @@ def load(s, frame=60):
     now=time.time(); loaded={}
     try:
         r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':180},timeout=(10,20)); r.raise_for_status()
-        for c in r.json()['candles']:
+        raw=r.json()['candles']
+        rejected={}; raw_times=[]; fields=set()
+        def reject(reason):
+            rejected[reason]=rejected.get(reason,0)+1
+        for c in raw:
             try:
-                k=int(c['time'])+offset; o,h,l,p=[float(c[x]) for x in ('open','high','low','close')]
-                if k%frame==0 and now-180*frame<=k and k+frame<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
-                    loaded[k]=[o,h,l,p,k,k+frame,2,0]
-            except (ValueError,KeyError,TypeError): continue
+                fields.update(str(x) for x in c.keys())
+                t=int(c['time']); raw_times.append(t)
+                k=t+offset
+                o,h,l,p=[float(c[x]) for x in ('open','high','low','close')]
+                if k%frame: reject('alignment')
+                elif k<now-180*frame: reject('too_old')
+                elif k+frame>now: reject('future_or_open')
+                elif c.get('closed') is False: reject('not_closed')
+                elif not all(math.isfinite(x) and x>0 for x in (o,h,l,p)): reject('invalid_price')
+                elif not l<=min(o,p)<=max(o,p)<=h: reject('ohlc_order')
+                else: loaded[k]=[o,h,l,p,k,k+frame,2,0]
+            except (ValueError,KeyError,TypeError,AttributeError,OverflowError):
+                reject('malformed')
+        ts=sorted(set(raw_times))
+        steps=sorted(set(y-x for x,y in zip(ts,ts[1:])))
+        print('CANDLE_DIAG '+json.dumps(dict(symbol=s,tf=frame,http=r.status_code,raw_count=len(raw),accepted=len(loaded),rejected=rejected,server_epoch=int(now),offset=offset,first=min(ts) if ts else None,last=max(ts) if ts else None,steps=steps[:12],fields=sorted(fields)[:30])),flush=True)
         with lock:
             cache[s][frame].update(loaded)
             frame_status[s][frame]='OK' if loaded else 'NO_VALID_OHLC'
             status[s]=' | '.join(str(f)+'s:'+frame_status[s][f] for f in HISTORY_FRAMES)
     except Exception as e:
+        print('CANDLE_DIAG_ERROR',s,frame,type(e).__name__,getattr(getattr(e,'response',None),'status_code',None),flush=True)
         with lock:
             code=getattr(getattr(e,'response',None),'status_code',None)
             frame_status[s][frame]=str(code or type(e).__name__)
