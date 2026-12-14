@@ -24,7 +24,9 @@ auto_stats={k:0 for k in stats}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
-        with open(STORE+'.tmp','w') as f: json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats},f)
+        with open(STORE+'.tmp','w') as f:
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats},f)
+            f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
@@ -41,7 +43,7 @@ def settle():
             if tick is None and now<a['deadline']+5: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
-            a.update(result=result,exit=p); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else stats)[result]+=1; del active[ident]; persist()
+            a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else stats)[result]+=1; del active[ident]; persist()
 
 
 def ingest(s,p,t):
@@ -274,13 +276,36 @@ def analyze(s,d,now):
 
 def analyze_basic(s,d,now):
     r=analyze(s,d,now)
-    if r['direction']!='WAIT' or not r.get('features'): return r
-    buy,sell=r['buy'],r['sell']
-    direction='BUY' if buy>=8 and buy-sell>=6 else 'SELL' if sell>=8 and sell-buy>=6 else 'WAIT'
-    fs=list(r['features'].values())
-    if any(x['adx']<20 or x['atr_pct']<=0 or abs(x['band_z'])>2.5 or (direction=='BUY' and x['rsi']>=72) or (direction=='SELL' and x['rsi']<=28) for x in fs): return r
-    if direction!='WAIT' and r.get('strategies',{}).get('REVERSAL','WAIT')=='WAIT' and r.get('strategies',{}).get('RANGE','WAIT')=='WAIT':
-        r.update(direction=direction,selected_strategies=['BASIC_TREND_TEST'],reason='Experimental majority trend',elite_candidate=False)
+    if not r.get('features'): return r
+    with lock:
+        bars={str(f):closed(s,f,now) for f in FRAMES[d]}
+    if min(map(len,bars.values()))<35: return r
+    v={}
+    for f,b in bars.items():
+        x=r['features'][f]; c=[a[3] for a in b]; p=c[-1]
+        sign=lambda z:int(z>0)-int(z<0)
+        hi=max(a[1] for a in b[-14:]); lo=min(a[2] for a in b[-14:])
+        stoch=100*(p-lo)/(hi-lo) if hi>lo else 50
+        typical=[sum(a[1:])/3 for a in b[-20:]]
+        mean=sum(typical)/20; md=sum(abs(a-mean) for a in typical)/20
+        cci=(typical[-1]-mean)/(.015*md) if md else 0
+        up=down=0
+        for a,z in zip(b[-15:-1],b[-14:]):
+            u=z[1]-a[1]; q=a[2]-z[2]
+            up+=u if u>max(q,0) else 0
+            down+=q if q>max(u,0) else 0
+        v[f]=dict(votes(x),stochastic=1 if 55<stoch<85 else -1 if 15<stoch<45 else 0,
+            cci=sign(cci) if 30<abs(cci)<200 else 0,
+            directional=sign(up-down) if x['adx']>=15 else 0,
+            bollinger=sign(x['band_z']) if .25<abs(x['band_z'])<2 else 0,
+            momentum=sign(p-c[-11]),sma=sign(sum(c[-9:])/9-sum(c[-21:])/21))
+    a=[z for q in v.values() for z in q.values()]
+    buy=a.count(1); sell=a.count(-1); n=len(a)
+    direction='BUY' if buy>n/2 else 'SELL' if sell>n/2 else 'WAIT'
+    if any(x['atr_pct']<=0 for x in r['features'].values()): direction='WAIT'
+    r.update(direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,
+        elite_candidate=False,strategy='VOTING_DEMO',selected_strategies=['VOTING'] if direction!='WAIT' else [],
+        reason='Demo majority vote: '+str(buy)+' BUY / '+str(sell)+' SELL / '+str(n-buy-sell)+' neutral')
     return r
 
 def open_auto_demo(s,d,first,second):
@@ -289,7 +314,7 @@ def open_auto_demo(s,d,first,second):
         tick=prices.get(s)
         if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2: return
         if any(a['kind']=='AUTO' and a['asset']==s for a in active.values()): return
-        if first['direction']!=second['direction'] or second['direction'] not in ('BUY','SELL'): return
+        if second['direction'] not in ('BUY','SELL'): return
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=now,deadline=now+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'])
         active[a['id']]=a; persist()
         return a
@@ -338,7 +363,7 @@ def scan(s,d):
     second=analyze_basic(s,d,time.time())
     with lock:
         after=prices.get(s,{}).get('received_at',0)
-    confirmed=after>before and first['direction']==second['direction'] and second['direction']!='WAIT' and bool(set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[])))
+    confirmed=second['direction'] in ('BUY','SELL')
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
         second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason='Double scan not confirmed: '+second['reason'])
