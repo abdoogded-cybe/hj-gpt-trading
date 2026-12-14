@@ -13,6 +13,11 @@ prices={}; ticks={s:deque(maxlen=20000) for s in SYMBOLS}
 cache={s:{f:{} for f in TFS} for s in SYMBOLS}
 alerts=deque(maxlen=100); history=deque(maxlen=500); last={}; stats={'CORRECT':0,'INCORRECT':0,'TIE':0,'INVALID':0}
 status={s:'PENDING' for s in SYMBOLS}
+frame_status={s:{f:'PENDING' for f in (5,15,30,60)} for s in SYMBOLS}
+HISTORY_FRAMES=(5,15,30,60)
+HISTORY_REFRESH=max(30,int(os.getenv('HJ_HISTORY_REFRESH_SECONDS','60')))
+HISTORY_STORE=os.getenv('HJ_CANDLE_STORE','candle_cache.json')
+history_pause_until=0
 active={}
 elite_stats={k:0 for k in stats}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
@@ -87,28 +92,66 @@ def stream():
             time.sleep(delay); delay=min(120,delay*2)
 
 def load(s, frame=60):
+    global history_pause_until
+    with lock:
+        if time.time()<history_pause_until: return
     # V6 used a fixed -7200 offset. Require explicit configuration if provider timestamps need adjustment.
     offset=int(os.getenv('OTCHARTS_TIME_OFFSET_SECONDS','0'))
     now=time.time(); loaded={}
     try:
-        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':150},timeout=(10,20)); r.raise_for_status()
+        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':180},timeout=(10,20)); r.raise_for_status()
         for c in r.json()['candles']:
             try:
                 k=int(c['time'])+offset; o,h,l,p=[float(c[x]) for x in ('open','high','low','close')]
-                if k%frame==0 and now-160*frame<=k and k+frame<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
+                if k%frame==0 and now-180*frame<=k and k+frame<=now and c.get('closed') is not False and all(math.isfinite(x) and x>0 for x in (o,h,l,p)) and l<=min(o,p)<=max(o,p)<=h:
                     loaded[k]=[o,h,l,p,k,k+frame,2,0]
             except (ValueError,KeyError,TypeError): continue
         with lock:
-            cache[s][frame].update(loaded); status[s]=('OK' if loaded else 'NO_VALID_OHLC') if frame==60 else status[s]
+            cache[s][frame].update(loaded)
+            frame_status[s][frame]='OK' if loaded else 'NO_VALID_OHLC'
+            status[s]=' | '.join(str(f)+'s:'+frame_status[s][f] for f in HISTORY_FRAMES)
     except Exception as e:
-        with lock: status[s]=str(getattr(getattr(e,'response',None),'status_code',None) or type(e).__name__)
+        with lock:
+            code=getattr(getattr(e,'response',None),'status_code',None)
+            frame_status[s][frame]=str(code or type(e).__name__)
+            status[s]=' | '.join(str(f)+'s:'+frame_status[s][f] for f in HISTORY_FRAMES)
+            if code==429: history_pause_until=max(history_pause_until,time.time()+300)
+            elif code in (401,403): history_pause_until=max(history_pause_until,time.time()+300)
+
+def save_candles():
+    try:
+        now=time.time()
+        with lock:
+            data={s:{str(f):{str(k):v[:] for k,v in cache[s][f].items() if now-180*f<=k and k+f<=now and v[6]>=2 and v[4]-k<=2 and k+f-v[5]<=2 and v[7]<=2} for f in HISTORY_FRAMES} for s in SYMBOLS}
+        with open(HISTORY_STORE+'.tmp','w') as out: json.dump(data,out)
+        os.replace(HISTORY_STORE+'.tmp',HISTORY_STORE)
+    except OSError as e: print('candle storage:',str(e),flush=True)
+
+def restore_candles():
+    try:
+        with open(HISTORY_STORE) as inp: data=json.load(inp)
+        now=time.time()
+        with lock:
+            for s in SYMBOLS:
+                for f in HISTORY_FRAMES:
+                    for key,v in data.get(s,{}).get(str(f),{}).items():
+                        k=int(key)
+                        if k%f==0 and now-180*f<=k and k+f<=now and len(v)==8 and all(isinstance(x,(int,float)) and math.isfinite(x) for x in v) and 0<v[2]<=min(v[0],v[3])<=max(v[0],v[3])<=v[1] and v[6]>=2 and v[4]-k<=2 and k+f-v[5]<=2 and v[7]<=2:
+                            cache[s][f].setdefault(k,v)
+    except (OSError,ValueError,TypeError,AttributeError): pass
 
 def historical():
+    restore_candles()
     while True:
-        workers=[threading.Thread(target=load,args=(s,f),daemon=True) for s in SYMBOLS for f in (5,15,30,60)]
-        for w in workers: w.start()
-        for w in workers: w.join()
-        time.sleep(300)
+        for f in HISTORY_FRAMES:
+            for s in SYMBOLS:
+                with lock:
+                    paused=time.time()<history_pause_until
+                    ready=len(closed(s,f,time.time()))>=35
+                if not paused and not ready: load(s,f)
+                time.sleep(0.5)
+        save_candles()
+        time.sleep(HISTORY_REFRESH)
 
 def closed(s,f,now):
     # Only complete, contiguous bars; no synthetic flat candles.
@@ -268,7 +311,7 @@ def reset():
 @app.route('/api/diagnostics')
 def diag():
     ensure(); now=time.time()
-    with lock:return jsonify(provider='OTCharts',server_time=now,symbols={s:{'data_age_seconds':now-prices[s]['received_at'] if s in prices else None,'frames':{f:len(closed(s,f,now)) for f in TFS},'history_status':status[s]} for s in SYMBOLS})
+    with lock:return jsonify(provider='OTCharts',server_time=now,symbols={s:{'data_age_seconds':now-prices[s]['received_at'] if s in prices else None,'frames':{f:len(closed(s,f,now)) for f in TFS},'history_status':status[s],'history_by_frame':frame_status[s]} for s in SYMBOLS})
 @app.route('/api/ticks')
 def tick_api():
     ensure()
