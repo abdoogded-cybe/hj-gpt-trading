@@ -44,17 +44,20 @@ history_pause_until=0
 active={}
 elite_stats={k:0 for k in stats}
 auto_stats={k:0 for k in stats}
+pattern_stats={k:0 for k in stats}
+used_candles=set()
+pattern_signals={}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
-    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{}))
+    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); used_candles.update(saved.get('used_candles',[]))
 except (OSError,ValueError,TypeError): pass
 
 def settle():
@@ -66,7 +69,7 @@ def settle():
             if tick is None and now<a['deadline']+5: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
-            a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else stats)[result]+=1; del active[ident]; persist()
+            a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]; persist()
 
 
 def ingest(s,p,t):
@@ -336,13 +339,61 @@ def analyze_basic(s,d,now):
         reason='Demo majority vote: '+str(buy)+' BUY / '+str(sell)+' SELL / '+str(n-buy-sell)+' neutral')
     return r
 
+def candle_key(s,d,kind,now):
+    system='AUTO' if kind in ('MANUAL','AUTO') else kind
+    return f'{system}|{s}|{d}|{int(now//d)*d}'
+
+def reserve_demo(s,d,kind,now):
+    key=candle_key(s,d,kind,now)
+    # Keep keys for the last day, including settled and cleared trades.
+    cutoff=now-86400
+    used_candles.intersection_update(k for k in list(used_candles) if int(k.rsplit('|',1)[1])>=cutoff)
+    if key in used_candles: return False
+    if any(candle_key(a['asset'],a['duration'],a['kind'],a['created'])==key for a in list(active.values())+list(history)): return False
+    used_candles.add(key)
+    return True
+
+def pattern_analysis(s,d,now):
+    with lock:
+        b=closed(s,d,now)
+        tick=prices.get(s)
+        live=state=='CONNECTED'
+    r={'direction':'WAIT','duration':d,'pattern':'NONE','count':len(b)}
+    if not live or not tick or not 0<=now-tick['received_at']<=2 or len(b)<35: return r
+    a,z=b[-2:]
+    o,h,l,p=z
+    span=h-l
+    if span<=0:return r
+    body=abs(p-o); lower=min(o,p)-l; upper=h-max(o,p)
+    prior=b[-21:-1]; lo=min(x[2] for x in prior); hi=max(x[1] for x in prior)
+    atr=features(b)['atr_pct']*p
+    if atr<=0:return r
+    near_lo=l<=lo+.5*atr; near_hi=h>=hi-.5*atr
+    bull=a[3]<a[0] and p>o and o<=a[3] and p>=a[0]
+    bear=a[3]>a[0] and p<o and o>=a[3] and p<=a[0]
+    if near_lo and (bull or (p>o and lower>=2*max(body,span*.05) and upper<=span*.25)):
+        r.update(direction='BUY',pattern='BULLISH_ENGULFING' if bull else 'HAMMER')
+    elif near_hi and (bear or (p<o and upper>=2*max(body,span*.05) and lower<=span*.25)):
+        r.update(direction='SELL',pattern='BEARISH_ENGULFING' if bear else 'SHOOTING_STAR')
+    return r
+
+def open_system_demo(s,d,r,kind):
+    now=time.time()
+    with lock:
+        tick=prices.get(s)
+        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2 or r['direction'] not in ('BUY','SELL'):return None
+        if not reserve_demo(s,d,kind,now):return None
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=now,deadline=now+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'])
+        active[a['id']]=a; persist()
+        return a
+
 def open_auto_demo(s,d,first,second):
     now=time.time()
     with lock:
         tick=prices.get(s)
         if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2: return
-        if any(a['kind']=='AUTO' and a['asset']==s for a in active.values()): return
         if second['direction'] not in ('BUY','SELL'): return
+        if not reserve_demo(s,d,'AUTO',now): return
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=now,deadline=now+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'])
         active[a['id']]=a; persist()
         return a
@@ -353,6 +404,10 @@ def monitor():
             settle()
             now=time.time()
             for s in SYMBOLS:
+                for d in (15,60):
+                    pr=pattern_analysis(s,d,now)
+                    with lock: pattern_signals[f'{s}|{d}']=dict(pr,asset=s)
+                    open_system_demo(s,d,pr,'PATTERN')
                 candidates=[analyze(s,d,now) for d in FRAMES]; candidates=[r for r in candidates if r['elite_candidate']]
                 if not candidates or len({r['direction'] for r in candidates})!=1: continue
                 r=max(candidates,key=lambda x:(len(x['frames']),x['duration']))
@@ -360,6 +415,7 @@ def monitor():
                     k=(s,r['direction']); tick=prices.get(s)
                     if not tick or time.time()-tick['received_at']>2 or now-last.get(k,0)<max(60,r['duration']): continue
                     last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a)
+                    open_system_demo(s,r['duration'],r,'ELITE')
         except Exception as e: print('monitor:',type(e).__name__,flush=True)
         time.sleep(5)
 
@@ -391,7 +447,7 @@ def scan(s,d):
     second=analyze_basic(s,d,time.time())
     with lock:
         after=prices.get(s,{}).get('received_at',0)
-    confirmed=second['direction'] in ('BUY','SELL')
+    confirmed=second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
         second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason='Double scan not confirmed: '+second['reason'])
@@ -409,6 +465,7 @@ def demo(s,d):
         alert_id=request.args.get('elite_id')
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
+        if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',now): return jsonify(error='One demo trade per system, pair and candle'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
         snapshot=analyze(s,d,now)
         a.update(analysis=snapshot,entry_received_at=tick['received_at'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
@@ -422,18 +479,18 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
-        for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0
+        for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/v7/reset',methods=['POST'])
 def reset():
     with lock:
-        for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0
+        for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/diagnostics')
