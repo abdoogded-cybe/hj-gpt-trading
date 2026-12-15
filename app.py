@@ -419,6 +419,22 @@ def analyze_basic(s,d,now):
     else:
         regime='TRANSITION'; names=['ROC','Candle body','Candle pressure','EMA']
     q=data[short][1]; z=data[long][1]
+    # Middle-only research: compare every tool in the same regime.
+    candidates={
+        'REVERSAL': ['RSI','Bollinger','Wick rejection','Support / Resistance','Stochastic','CCI'],
+        'TREND': ['EMA','MACD','Candle pressure','Breakout','ROC','Candle body'],
+        'RANGE': ['Stochastic','CCI','Support / Resistance','Wick rejection','RSI','Bollinger'],
+        'TRANSITION': ['ROC','Candle body','Candle pressure','EMA','Wick rejection','Breakout']
+    }[regime]
+    def sample_key(k): return f'{s}|{d}|ADAPTIVE2|{regime}|IND:{k}'
+    with lock:
+        samples={k:list(voting_samples.get(sample_key(k),[])) for k in candidates}
+    # Keep baseline selection until all candidates have enough observations.
+    if all(len(samples[k])>=40 for k in candidates):
+        def rank(k):
+            a=samples[k][-60:]
+            return (sum(a)+5)/(len(a)+10)
+        names=sorted(candidates,key=rank,reverse=True)[:4]
     v={k:q[k][0] if q[k][0]==z[k][0] else 0 for k in names}
     buy=list(v.values()).count(1); sell=list(v.values()).count(-1)
     direction=1 if buy>=3 and not sell else -1 if sell>=3 and not buy else 0
@@ -426,7 +442,7 @@ def analyze_basic(s,d,now):
     if span<=0 or abs(tick['price']-p)>.5*span or direction*(tick['price']-p)<-.25*span: direction=0
     label='BUY' if direction>0 else 'SELL' if direction<0 else 'WAIT'
     tools=[dict(name=k,value=round(q[k][1],5),context_value=round(z[k][1],5),vote=v[k]) for k in names]
-    signals={f'{s}|{d}|ADAPTIVE|IND:{k}':val for k,val in v.items() if val}
+    signals={sample_key(k):q[k][0] for k in candidates if q[k][0] and q[k][0]==z[k][0]}
     r.update(direction=label,regime=regime,tools=tools,buy=buy,sell=sell,score=25*max(buy,sell),votes={short:{k:q[k][0] for k in names},long:{k:z[k][0] for k in names}},features={f:t[0] for f,t in data.items()},shadow_signals=signals,selected_strategies=[regime] if direction else [],reason=regime+' | '+('Confirmed agreement' if direction else 'No confirmed agreement'))
     return r
 
