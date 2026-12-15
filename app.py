@@ -67,7 +67,7 @@ def settle():
         for ident,a in list(active.items()):
             if now<a['deadline']: continue
             tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
-            if tick is None and now<a['deadline']+5: continue
+            if tick is None and now<a['deadline']+10: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
             a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
@@ -78,9 +78,17 @@ def settle():
             persist()
 
 
-def ingest(s,p,t):
+last_source={}
+def fresh_tick(tick,now,limit=2):
+    return bool(tick and 0<=now-tick['received_at']<=limit and -1<=now-tick['source_time']<=limit)
+
+def ingest(s,p,t,received):
     with lock:
-        prices[s]={'price':p,'received_at':t}; ticks[s].append({'time':t,'price':p})
+        if not math.isfinite(t) or t>received+1 or received-t>5: return False
+        previous=last_source.get(s)
+        if previous and (t<previous[0] or (t==previous[0] and p==previous[1])): return False
+        last_source[s]=(t,p)
+        prices[s]={'price':p,'received_at':received,'source_time':t}; ticks[s].append({'time':t,'price':p,'received_at':received})
         for f in (5,15,30,60):
             k=int(t//f)*f; c=cache[s][f].get(k)
             if c is None: cache[s][f][k]=[p,p,p,p,t,t,1,0]
@@ -89,6 +97,7 @@ def ingest(s,p,t):
                 c[7]=max(c[7],t-c[5]); c[5]=t; c[6]+=1
             for old in list(cache[s][f]):
                 if old<k-180*f: del cache[s][f][old]
+        return True
 
 def stream():
     global state
@@ -114,9 +123,10 @@ def stream():
                             if s.endswith('OTC'): s=s[:-3]
                             s+='_otc'; p=float(d['price'])
                             if s in SYMBOLS and math.isfinite(p) and p>0:
-                                ingest(s,p,time.time())
-                                with lock: state='CONNECTED'
-                                delay=5
+                                t=float(d['time'])+int(os.getenv('OTCHARTS_TIME_OFFSET_SECONDS','0'))
+                                if ingest(s,p,t,time.time()):
+                                    with lock: state='CONNECTED'
+                                    delay=5
                         except (ValueError,TypeError,KeyError): pass
                         finally: lines=[]
                     if sum(map(len,lines))>1048576: raise ValueError('SSE buffer')
@@ -238,7 +248,7 @@ def historical():
                     ready=len(closed(s,f,now))>=35
                     key=(s,f)
                     due=now-last_attempt.get(key,0)>=max(300,HISTORY_REFRESH//3)
-                    connected=state=='CONNECTED' and tick is not None and 0<=now-tick['received_at']<=5
+                    connected=state=='CONNECTED' and fresh_tick(tick,now,5)
                     first=key not in last_attempt
                 if not paused and not ready and due and (first or connected):
                     last_attempt[key]=now
@@ -315,7 +325,7 @@ def analyze(s,d,now):
     with lock:
         bs=[closed(s,f,now) for f in frames]; tick=prices.get(s); live=state=='CONNECTED'
     result={'duration':d,'frames':frames,'counts':[len(b) for b in bs],'required_candles':35,'direction':'WAIT','elite_candidate':False,'mode':'DEMO','strategy':'V8_RULES'}
-    if not live or not tick or not 0<=now-tick['received_at']<=2 or min(map(len,bs))<35: return dict(result,reason='Waiting for 35 fresh contiguous candles per frame')
+    if not live or not fresh_tick(tick,now) or min(map(len,bs))<35: return dict(result,reason='Waiting for 35 fresh contiguous candles per frame')
     fs={str(f):features(b) for f,b in zip(frames,bs)}
     v={f:votes(x) for f,x in fs.items()}
     allv=[x for q in v.values() for x in q.values()]
@@ -432,7 +442,7 @@ def pattern_analysis(s,d,now):
     with lock:
         b=closed(s,d,now); tick=prices.get(s); live=state=='CONNECTED'
     r={'direction':'WAIT','duration':d,'pattern':'NONE','patterns':[],'neutral':[],'count':len(b)}
-    if not live or not tick or not 0<=now-tick['received_at']<=2 or len(b)<35:return r
+    if not live or not fresh_tick(tick,now) or len(b)<35:return r
     matches,neutral=detect_patterns(b)
     r['neutral']=neutral
     if len({x[1] for x in matches})==1 and not neutral:
@@ -444,9 +454,9 @@ def open_system_demo(s,d,r,kind):
     now=time.time()
     with lock:
         tick=prices.get(s)
-        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2 or r['direction'] not in ('BUY','SELL'):return None
-        if not reserve_demo(s,d,kind,now):return None
-        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=now,deadline=now+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'])
+        if state!='CONNECTED' or not fresh_tick(tick,now) or r['direction'] not in ('BUY','SELL'):return None
+        if not reserve_demo(s,d,kind,tick['source_time']):return None
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
         return a
 
@@ -454,10 +464,10 @@ def open_auto_demo(s,d,first,second):
     now=time.time()
     with lock:
         tick=prices.get(s)
-        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=2: return
+        if state!='CONNECTED' or not fresh_tick(tick,now): return
         if second['direction'] not in ('BUY','SELL'): return
-        if not reserve_demo(s,d,'AUTO',now): return
-        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=now,deadline=now+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'])
+        if not reserve_demo(s,d,'AUTO',tick['source_time']): return
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
         return a
 
@@ -476,7 +486,7 @@ def monitor():
                 r=max(candidates,key=lambda x:(len(x['frames']),x['duration']))
                 with lock:
                     k=(s,r['direction']); tick=prices.get(s)
-                    if not tick or time.time()-tick['received_at']>2 or now-last.get(k,0)<max(60,r['duration']): continue
+                    if not fresh_tick(tick,time.time()) or now-last.get(k,0)<max(60,r['duration']): continue
                     last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a)
                     open_system_demo(s,r['duration'],r,'ELITE')
         except Exception as e: print('monitor:',type(e).__name__,flush=True)
@@ -497,7 +507,7 @@ def home():
 def market():
     ensure(); now=time.time()
     with lock:
-        live={s:p for s,p in prices.items() if now-p['received_at']<15}
+        live={s:p for s,p in prices.items() if fresh_tick(p,now,15)}
         return jsonify(bot='HJ GPT Trading',version='V8',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
 @app.route('/api/v6/scan/<s>/<int:d>')
 def scan(s,d):
@@ -505,11 +515,11 @@ def scan(s,d):
     if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
     first=analyze_basic(s,d,time.time())
     with lock:
-        before=prices.get(s,{}).get('received_at',0)
+        before=prices.get(s,{}).get('source_time',0)
     time.sleep(1)
     second=analyze_basic(s,d,time.time())
     with lock:
-        after=prices.get(s,{}).get('received_at',0)
+        after=prices.get(s,{}).get('source_time',0)
     confirmed=second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
@@ -524,14 +534,14 @@ def demo(s,d):
     if s not in SYMBOLS or d not in FRAMES or direction not in ('BUY','SELL'): return jsonify(error='Invalid manual demo request'),400
     with lock:
         tick=prices.get(s)
-        if state!='CONNECTED' or not tick or not 0<=now-tick['received_at']<=5: return jsonify(error='No fresh market price'),409
+        if state!='CONNECTED' or not fresh_tick(tick,now,5): return jsonify(error='No fresh market price'),409
         alert_id=request.args.get('elite_id')
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
-        if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',now): return jsonify(error='One demo trade per system, pair and candle'),409
-        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=now,deadline=now+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
+        if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',tick['source_time']): return jsonify(error='One demo trade per system, pair and candle'),409
+        a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
         snapshot=analyze(s,d,now)
-        a.update(analysis=snapshot,entry_received_at=tick['received_at'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
+        a.update(analysis=snapshot,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
         if source: a.update(elite_id=alert_id,signal_direction=source['direction'],elite_analysis=source)
         active[a['id']]=a; persist()
         return jsonify(a)
@@ -561,7 +571,7 @@ def reset():
 @app.route('/api/diagnostics')
 def diag():
     ensure(); now=time.time()
-    with lock:return jsonify(provider='OTCharts',server_time=now,symbols={s:{'data_age_seconds':now-prices[s]['received_at'] if s in prices else None,'frames':{f:len(closed(s,f,now)) for f in TFS},'history_status':status[s],'history_by_frame':frame_status[s]} for s in SYMBOLS})
+    with lock:return jsonify(provider='OTCharts',server_time=now,symbols={s:{'data_age_seconds':now-prices[s]['source_time'] if s in prices else None,'receive_age_seconds':now-prices[s]['received_at'] if s in prices else None,'source_delay_seconds':prices[s]['received_at']-prices[s]['source_time'] if s in prices else None,'frames':{f:len(closed(s,f,now)) for f in TFS},'history_status':status[s],'history_by_frame':frame_status[s]} for s in SYMBOLS})
 @app.route('/api/ticks')
 def tick_api():
     ensure()
