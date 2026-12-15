@@ -46,19 +46,22 @@ elite_stats={k:0 for k in stats}
 auto_stats={k:0 for k in stats}
 pattern_stats={k:0 for k in stats}
 pattern_breakdown={}
+voting_samples={}
+voting_pending={}
 used_candles=set()
 pattern_signals={}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'voting_samples':voting_samples,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
+    voting_samples.update(saved.get('voting_samples',{})); voting_pending.update(saved.get('voting_pending',{}))
 except (OSError,ValueError,TypeError): pass
 
 # Historical attribution cannot distinguish solo from combined signals.
@@ -81,6 +84,19 @@ def settle():
                 key=f'{group}: {" + ".join(names)}|{a["asset"]}|{a["duration"]}'
                 row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
+        changed=False
+        for key,a in list(voting_pending.items()):
+            if now<a['deadline']: continue
+            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
+            if tick is None and now<a['deadline']+10: continue
+            if tick and tick['price']!=a['entry']:
+                actual=1 if tick['price']>a['entry'] else -1
+                for name,signal in a['signals'].items():
+                    series=voting_samples.setdefault(name,[])
+                    series.append(int(signal==actual))
+                    del series[:-120]
+            del voting_pending[key]; changed=True
+        if changed: persist()
 
 
 last_source={}
@@ -386,13 +402,63 @@ def analyze_basic(s,d,now):
             bollinger=sign(x['band_z']) if .25<abs(x['band_z'])<2 else 0,
             momentum=sign(p-c[-11]),sma=sign(sum(c[-9:])/9-sum(c[-21:])/21))
     a=[z for q in v.values() for z in q.values()]
-    buy=a.count(1); sell=a.count(-1); n=len(a)
-    direction='BUY' if buy>n/2 else 'SELL' if sell>n/2 else 'WAIT'
-    if any(x['atr_pct']<=0 for x in r['features'].values()): direction='WAIT'
-    r.update(direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,
-        elite_candidate=False,strategy='VOTING_DEMO',selected_strategies=['VOTING'] if direction!='WAIT' else [],
-        reason=r['frame_mode']+' | Demo majority vote: '+str(buy)+' BUY / '+str(sell)+' SELL / '+str(n-buy-sell)+' neutral')
+    buy=a.count(1); sell=a.count(-1)
+    short,long=(bars[str(f)] for f in frames)
+    x,y=(r['features'][str(f)] for f in frames)
+    trend=1 if y['ema_gap']>0 else -1 if y['ema_gap']<0 else 0
+    regime=('TREND_UP' if trend>0 else 'TREND_DOWN') if y['adx']>=25 and trend else 'RANGE' if y['adx']<20 and x['adx']<25 else 'TRANSITION'
+    prefix=f'{s}|{d}|{regime}|'
+    families={'TREND':('trend','sma','directional'),'MOMENTUM':('momentum','roc','rsi','stochastic','cci','momentum'),'PRICE':('price_action','structure','bollinger')}
+    signals={}
+    for f,q in v.items():
+        for name,val in q.items():
+            if val: signals[prefix+f'IND:{f}:{name}']=val
+    def sign(z): return int(z>0)-int(z<0)
+    def weight(name):
+        with lock: sample=list(voting_samples.get(name,[]))
+        # Train on older outcomes, check on newer unseen outcomes; never use pending data.
+        if len(sample)<60: return 1.0
+        train=sample[:-30]; test=sample[-30:]
+        if sum(train)/len(train)<.45 and sum(test)/len(test)<.45: return 0.0
+        return max(.5,min(1.5,2*(sum(train)+5)/(len(train)+10))) if sum(test)/len(test)>=.5 else .5
+    groups={}
+    for group,names in families.items():
+        names=set(names)
+        weighted=[(q[k],weight(prefix+f'IND:{f}:{k}')) for f,q in v.items() for k in names if k in q]
+        total=sum(w for z,w in weighted)
+        groups[group]=sum(z*w for z,w in weighted)/total if total else 0
+    composite=sum(groups.values())/len(groups)
+    trend_signal='BUY' if composite>=.45 and trend==1 else 'SELL' if composite<=-.45 and trend==-1 else 'WAIT'
+    strategies=experimental_strategies([short,long],r['features'],trend_signal)
+    for name,value in strategies.items():
+        if value!='WAIT': signals[prefix+'STR:'+name]=1 if value=='BUY' else -1
+    allowed=('TREND',) if regime.startswith('TREND') else ('RANGE','REVERSAL') if regime=='RANGE' else ()
+    chosen=[k for k in allowed if strategies[k]!='WAIT' and weight(prefix+'STR:'+k)>0]
+    directions={strategies[k] for k in chosen}
+    direction=next(iter(directions)) if len(directions)==1 else 'WAIT'
+    # Quality filter: real volatility, no oversized candle or extreme trend entry.
+    o,h,l,p=short[-1]
+    quality=all(z['atr_pct']>0 for z in (x,y)) and h-l<=3*x['atr_pct']*p and abs(p-tick['price'])<=.5*x['atr_pct']*p
+    if regime.startswith('TREND') and (abs(x['band_z'])>2.5 or (direction=='BUY' and x['rsi']>=72) or (direction=='SELL' and x['rsi']<=28)): quality=False
+    if not quality: direction='WAIT'
+    r.update(direction=direction,buy=buy,sell=sell,score=round(100*abs(composite)),votes=v,
+        elite_candidate=False,strategy='VOTING_ADAPTIVE_DEMO',regime=regime,strategies=strategies,shadow_signals=signals,
+        selected_strategies=chosen if direction!='WAIT' else [],
+        reason=regime+' | '+('Quality blocked' if not quality else '+'.join(chosen) if direction!='WAIT' else 'No regime strategy confirmed')+' | research score, not win probability')
     return r
+
+def voting_observe(s,d,r):
+    now=time.time()
+    with lock:
+        tick=prices.get(s)
+        if not r.get('shadow_signals') or not entry_ready(s,d,'AUTO',tick,now): return
+        key=f'{s}|{d}|{int(tick["source_time"]//d)*d}'
+        marker='VOTING_SHADOW|'+key
+        if marker in used_candles or key in voting_pending: return
+        if len(voting_pending)>=500: return
+        used_candles.add(marker)
+        voting_pending[key]=dict(asset=s,deadline=tick['source_time']+d,entry=tick['price'],signals=r['shadow_signals'])
+        persist()
 
 def candle_key(s,d,kind,now):
     system='AUTO' if kind in ('MANUAL','AUTO') else kind
@@ -546,6 +612,7 @@ def scan(s,d):
     second=analyze_basic(s,d,time.time())
     with lock:
         after=prices.get(s,{}).get('source_time',0)
+    voting_observe(s,d,second)
     confirmed=second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
@@ -583,7 +650,7 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
