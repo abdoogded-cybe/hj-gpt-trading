@@ -61,6 +61,10 @@ try:
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
 except (OSError,ValueError,TypeError): pass
 
+# Historical attribution cannot distinguish solo from combined signals.
+# Preserve existing totals under an explicit legacy label.
+pattern_breakdown={ (k if k.startswith(('SOLO: ','COMBO: ','LEGACY: ')) else 'LEGACY: '+k):v for k,v in pattern_breakdown.items() }
+
 def settle():
     now=time.time()
     with lock:
@@ -72,9 +76,10 @@ def settle():
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
             a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
             if a['kind']=='PATTERN':
-                for name in set(a.get('analysis',{}).get('patterns') or [a.get('analysis',{}).get('pattern','UNKNOWN')]):
-                    key=f'{name}|{a["asset"]}|{a["duration"]}'
-                    row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
+                names=sorted(set(a.get('analysis',{}).get('patterns') or [a.get('analysis',{}).get('pattern','UNKNOWN')]))
+                group='SOLO' if len(names)==1 else 'COMBO'
+                key=f'{group}: {" + ".join(names)}|{a["asset"]}|{a["duration"]}'
+                row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
 
 
