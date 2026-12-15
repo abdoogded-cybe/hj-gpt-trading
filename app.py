@@ -357,8 +357,8 @@ def analyze_basic(s,d,now):
     r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='VOTING_DEMO',selected_strategies=[])
     if not live or not fresh_tick(tick,now):
         return dict(r,reason='Waiting for fresh source price')
-    if len(all_bars[str(d)])<35:
-        return dict(r,reason='Waiting for 35 consecutive primary-frame candles')
+    if min(counts)<35:
+        return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
     bars={f:b for f,b in all_bars.items() if len(b)>=35}
     r.update(features={f:features(b) for f,b in bars.items()},frame_mode='DUAL' if len(bars)==2 else 'PRIMARY_ONLY',analysis_frames=[int(f) for f in bars])
     v={}
@@ -458,11 +458,21 @@ def pattern_analysis(s,d,now):
     elif matches or neutral:r['pattern']='WAIT: '+', '.join([x[0] for x in matches]+neutral)
     return r
 
+def entry_ready(s,d,kind,tick,now):
+    # Called under lock, use source clock and never bypass closed-bar readiness.
+    if state!='CONNECTED' or not fresh_tick(tick,now): return False
+    frames=(d,) if kind=='PATTERN' else FRAMES[d]
+    return all(int(tick['source_time']//f)==int(now//f) and len(closed(s,f,tick['source_time']))>=35 for f in frames)
+
 def open_system_demo(s,d,r,kind):
     now=time.time()
     with lock:
         tick=prices.get(s)
-        if state!='CONNECTED' or not fresh_tick(tick,now) or r['direction'] not in ('BUY','SELL'):return None
+        if not entry_ready(s,d,kind,tick,now) or r['direction'] not in ('BUY','SELL'):return None
+        # Recheck the same strategy on the current candle snapshot.
+        current=pattern_analysis(s,d,now) if kind=='PATTERN' else analyze(s,d,now)
+        if current['direction']!=r['direction'] or (kind=='ELITE' and not current['elite_candidate']): return None
+        r=current
         if not reserve_demo(s,d,kind,tick['source_time']):return None
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
@@ -472,8 +482,10 @@ def open_auto_demo(s,d,first,second):
     now=time.time()
     with lock:
         tick=prices.get(s)
-        if state!='CONNECTED' or not fresh_tick(tick,now): return
-        if second['direction'] not in ('BUY','SELL'): return
+        if not entry_ready(s,d,'AUTO',tick,now): return
+        current=analyze_basic(s,d,now)
+        if second['direction'] not in ('BUY','SELL') or current['direction']!=second['direction']: return
+        second=dict(second,counts=current['counts'],entry_check=current)
         if not reserve_demo(s,d,'AUTO',tick['source_time']): return
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
@@ -495,8 +507,9 @@ def monitor():
                 with lock:
                     k=(s,r['direction']); tick=prices.get(s)
                     if not fresh_tick(tick,time.time()) or now-last.get(k,0)<max(60,r['duration']): continue
-                    last[k]=now; a=dict(r,id=uuid.uuid4().hex,asset=s,created=now,deadline=now+r['duration'],kind='ELITE'); alerts.appendleft(a)
-                    open_system_demo(s,r['duration'],r,'ELITE')
+                    trade=open_system_demo(s,r['duration'],r,'ELITE')
+                    if trade:
+                        last[k]=now; a=dict(trade['analysis'],id=uuid.uuid4().hex,asset=s,created=trade['created'],deadline=trade['deadline'],kind='ELITE'); alerts.appendleft(a)
         except Exception as e: print('monitor:',type(e).__name__,flush=True)
         time.sleep(5)
 
@@ -535,6 +548,10 @@ def scan(s,d):
     if confirmed and request.args.get('auto_demo')=='1':
         a=open_auto_demo(s,d,first,second)
         second['auto_demo_opened']=bool(a)
+        if not a:
+            with lock:
+                ready=entry_ready(s,d,'AUTO',prices.get(s),time.time())
+            if not ready: second.update(direction='WAIT',confirmed=False,reason='Entry blocked: candles or fresh price missing')
     return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
@@ -546,6 +563,7 @@ def demo(s,d):
         alert_id=request.args.get('elite_id')
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
+        if not entry_ready(s,d,'ELITE' if source else 'MANUAL',tick,now): return jsonify(error='Waiting for 35 consecutive closed candles per frame'),409
         if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',tick['source_time']): return jsonify(error='One demo trade per system, pair and candle'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
         snapshot=analyze(s,d,now)
