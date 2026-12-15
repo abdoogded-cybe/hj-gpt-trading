@@ -15,7 +15,30 @@ alerts=deque(maxlen=100); history=deque(maxlen=500); last={}; stats={'CORRECT':0
 status={s:'PENDING' for s in SYMBOLS}
 frame_status={s:{f:'PENDING' for f in (5,15,30,60)} for s in SYMBOLS}
 HISTORY_FRAMES=(5,15,30,60)
-HISTORY_REFRESH=max(30,int(os.getenv('HJ_HISTORY_REFRESH_SECONDS','60')))
+HISTORY_REFRESH=max(900,int(os.getenv('HJ_HISTORY_REFRESH_SECONDS','900')))
+HISTORY_LIMIT=50
+HISTORY_DAILY_UNITS=7200
+HISTORY_BUDGET_STORE=os.getenv('HJ_HISTORY_BUDGET_STORE','history_budget.json')
+
+def reserve_history():
+    # Conservative accounting: reserve the requested candle count even on failure.
+    day=time.strftime('%Y-%m-%d',time.gmtime())
+    with lock:
+        try:
+            with open(HISTORY_BUDGET_STORE) as inp: record=json.load(inp)
+            if record.get('day')==day: used=int(record['used'])
+            else: used=0
+            if used<0: return False
+        except FileNotFoundError: used=0
+        except (OSError,ValueError,TypeError,KeyError,AttributeError): return False
+        if used+HISTORY_LIMIT>HISTORY_DAILY_UNITS: return False
+        try:
+            with open(HISTORY_BUDGET_STORE+'.tmp','w') as out:
+                json.dump({'day':day,'used':used+HISTORY_LIMIT},out)
+                out.flush(); os.fsync(out.fileno())
+            os.replace(HISTORY_BUDGET_STORE+'.tmp',HISTORY_BUDGET_STORE)
+        except OSError: return False
+        return True
 HISTORY_STORE=os.getenv('HJ_CANDLE_STORE','candle_cache.json')
 history_pause_until=0
 active={}
@@ -101,8 +124,13 @@ def load(s, frame=60):
     # V6 used a fixed -7200 offset. Require explicit configuration if provider timestamps need adjustment.
     offset=int(os.getenv('OTCHARTS_TIME_OFFSET_SECONDS','0'))
     now=time.time(); loaded={}
+    if not reserve_history():
+        with lock:
+            frame_status[s][frame]='LOCAL_HISTORY_BUDGET_LIMIT'
+            status[s]=' | '.join(str(f)+'s:'+frame_status[s][f] for f in HISTORY_FRAMES)
+        return
     try:
-        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':180},timeout=(10,20)); r.raise_for_status()
+        r=requests.get('https://otcharts.com/v1/candles',headers=HEADERS,params={'venue':'otc','symbol':s,'tf':frame,'limit':HISTORY_LIMIT},timeout=(10,20)); r.raise_for_status()
         raw=r.json()['candles']
         rejected={}; raw_times=[]; fields=set()
         def reject(reason):
