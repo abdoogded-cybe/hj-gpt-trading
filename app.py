@@ -369,82 +369,50 @@ def analyze(s,d,now):
     return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
 def analyze_basic(s,d,now):
+    # Middle system only: direct OHLC price action, no technical indicators.
     frames=FRAMES[d]
     with lock:
-        all_bars={str(f):closed(s,f,now) for f in frames}
+        bars={str(f):closed(s,f,now) for f in frames}
         tick=prices.get(s)
         live=state=='CONNECTED'
-    counts=[len(all_bars[str(f)]) for f in frames]
-    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='VOTING_DEMO',selected_strategies=[])
+    counts=[len(bars[str(f)]) for f in frames]
+    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='PRICE_ACTION_DEMO',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={})
     if not live or not fresh_tick(tick,now):
         return dict(r,reason='Waiting for fresh source price')
     if min(counts)<35:
         return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
-    bars={f:b for f,b in all_bars.items() if len(b)>=35}
-    r.update(features={f:features(b) for f,b in bars.items()},frame_mode='DUAL' if len(bars)==2 else 'PRIMARY_ONLY',analysis_frames=[int(f) for f in bars])
-    v={}
-    for f,b in bars.items():
-        x=r['features'][f]; c=[a[3] for a in b]; p=c[-1]
-        sign=lambda z:int(z>0)-int(z<0)
-        hi=max(a[1] for a in b[-14:]); lo=min(a[2] for a in b[-14:])
-        stoch=100*(p-lo)/(hi-lo) if hi>lo else 50
-        typical=[sum(a[1:])/3 for a in b[-20:]]
-        mean=sum(typical)/20; md=sum(abs(a-mean) for a in typical)/20
-        cci=(typical[-1]-mean)/(.015*md) if md else 0
-        up=down=0
-        for a,z in zip(b[-15:-1],b[-14:]):
-            u=z[1]-a[1]; q=a[2]-z[2]
-            up+=u if u>max(q,0) else 0
-            down+=q if q>max(u,0) else 0
-        v[f]=dict(votes(x),stochastic=1 if 55<stoch<85 else -1 if 15<stoch<45 else 0,
-            cci=sign(cci) if 30<abs(cci)<200 else 0,
-            directional=sign(up-down) if x['adx']>=15 else 0,
-            bollinger=sign(x['band_z']) if .25<abs(x['band_z'])<2 else 0,
-            momentum=sign(p-c[-11]),sma=sign(sum(c[-9:])/9-sum(c[-21:])/21))
-    a=[z for q in v.values() for z in q.values()]
-    buy=a.count(1); sell=a.count(-1)
-    short,long=(bars[str(f)] for f in frames)
-    x,y=(r['features'][str(f)] for f in frames)
-    trend=1 if y['ema_gap']>0 else -1 if y['ema_gap']<0 else 0
-    regime=('TREND_UP' if trend>0 else 'TREND_DOWN') if y['adx']>=25 and trend else 'RANGE' if y['adx']<20 and x['adx']<25 else 'TRANSITION'
-    prefix=f'{s}|{d}|{regime}|'
-    families={'TREND':('trend','sma','directional'),'MOMENTUM':('momentum','roc','rsi','stochastic','cci','momentum'),'PRICE':('price_action','structure','bollinger')}
-    signals={}
-    for f,q in v.items():
-        for name,val in q.items():
-            if val: signals[prefix+f'IND:{f}:{name}']=val
-    def sign(z): return int(z>0)-int(z<0)
-    def weight(name):
-        with lock: sample=list(voting_samples.get(name,[]))
-        # Train on older outcomes, check on newer unseen outcomes; never use pending data.
-        if len(sample)<60: return 1.0
-        train=sample[:-30]; test=sample[-30:]
-        if sum(train)/len(train)<.45 and sum(test)/len(test)<.45: return 0.0
-        return max(.5,min(1.5,2*(sum(train)+5)/(len(train)+10))) if sum(test)/len(test)>=.5 else .5
-    groups={}
-    for group,names in families.items():
-        names=set(names)
-        weighted=[(q[k],weight(prefix+f'IND:{f}:{k}')) for f,q in v.items() for k in names if k in q]
-        total=sum(w for z,w in weighted)
-        groups[group]=sum(z*w for z,w in weighted)/total if total else 0
-    composite=sum(groups.values())/len(groups)
-    trend_signal='BUY' if composite>=.45 and trend==1 else 'SELL' if composite<=-.45 and trend==-1 else 'WAIT'
-    strategies=experimental_strategies([short,long],r['features'],trend_signal)
-    for name,value in strategies.items():
-        if value!='WAIT': signals[prefix+'STR:'+name]=1 if value=='BUY' else -1
-    allowed=('TREND',) if regime.startswith('TREND') else ('RANGE','REVERSAL') if regime=='RANGE' else ()
-    chosen=[k for k in allowed if strategies[k]!='WAIT' and weight(prefix+'STR:'+k)>0]
-    directions={strategies[k] for k in chosen}
-    direction=next(iter(directions)) if len(directions)==1 else 'WAIT'
-    # Quality filter: real volatility, no oversized candle or extreme trend entry.
-    o,h,l,p=short[-1]
-    quality=all(z['atr_pct']>0 for z in (x,y)) and h-l<=3*x['atr_pct']*p and abs(p-tick['price'])<=.5*x['atr_pct']*p
-    if regime.startswith('TREND') and (abs(x['band_z'])>2.5 or (direction=='BUY' and x['rsi']>=72) or (direction=='SELL' and x['rsi']<=28)): quality=False
-    if not quality: direction='WAIT'
-    r.update(direction=direction,buy=buy,sell=sell,score=round(100*abs(composite)),votes=v,
-        elite_candidate=False,strategy='VOTING_ADAPTIVE_DEMO',regime=regime,strategies=strategies,shadow_signals=signals,
-        selected_strategies=chosen if direction!='WAIT' else [],
-        reason=regime+' | '+('Quality blocked' if not quality else '+'.join(chosen) if direction!='WAIT' else 'No regime strategy confirmed')+' | research score, not win probability')
+    def sign(x): return int(x>0)-int(x<0)
+    def read(b):
+        o,h,l,p=b[-1]; span=h-l
+        if span<=0:return {},{},0
+        body=(p-o)/span; lower=(min(o,p)-l)/span; upper=(h-max(o,p))/span
+        recent=b[-5:]; prior=b[-21:-1]
+        hi=max(x[1] for x in prior); lo=min(x[2] for x in prior)
+        seq=sum(sign(x[3]-x[0]) for x in recent)
+        prev=b[-4:-1]
+        structure=1 if all(x[1]>y[1] and x[2]>y[2] for y,x in zip(prev,prev[1:])) else -1 if all(x[1]<y[1] and x[2]<y[2] for y,x in zip(prev,prev[1:])) else 0
+        breakout=1 if p>hi and body>=.5 else -1 if p<lo and body<=-.5 else 0
+        rejection=1 if l<=lo and p>lo and lower>=.4 and body>0 else -1 if h>=hi and p<hi and upper>=.4 and body<0 else 0
+        pressure=sum((x[3]-x[0])/(x[1]-x[2]) for x in recent if x[1]>x[2])/5
+        v=dict(body=sign(body) if abs(body)>=.5 else 0,wicks=1 if lower>=.45 and lower>2*upper else -1 if upper>=.45 and upper>2*lower else 0,sequence=sign(seq) if abs(seq)>=3 else 0,structure=structure,breakout=breakout,rejection=rejection,pressure=sign(pressure) if abs(pressure)>=.35 else 0)
+        return v,dict(body=body,lower_wick=lower,upper_wick=upper,support=lo,resistance=hi,pressure=pressure),span
+    data={f:read(b) for f,b in bars.items()}
+    if any(not x[0] for x in data.values()):return dict(r,reason='Flat candle')
+    v={f:x[0] for f,x in data.items()}
+    short,long=(str(f) for f in frames)
+    q=v[short]; z=v[long]
+    scores=[sum(q.values()),sum(z.values())]
+    direction=sign(scores[0])
+    # Require agreement of independent price-action context and entry trigger.
+    trigger=q['breakout'] or q['rejection'] or (q['body'] if q['sequence']==q['body'] and q['structure']==q['body'] else 0)
+    context=z['structure'] or z['sequence'] or z['rejection']
+    p=bars[short][-1][3]; span=data[short][2]
+    fresh_move=abs(tick['price']-p)<=.5*span and direction*(tick['price']-p)>=-.25*span
+    confirmed=direction!=0 and direction*scores[0]>=3 and direction*scores[1]>=2 and trigger==direction and context==direction and fresh_move
+    label='BUY' if direction>0 else 'SELL' if direction<0 else 'WAIT'
+    signals={f'{s}|{d}|PRICE_ACTION|IND:{f}:{k}':val for f,row in v.items() for k,val in row.items() if val}
+    vals=[val for row in v.values() for val in row.values()]
+    r.update(direction=label if confirmed else 'WAIT',buy=vals.count(1),sell=vals.count(-1),score=round(100*abs(sum(vals))/len(vals)),votes=v,features={f:x[1] for f,x in data.items()},frame_mode='DUAL',analysis_frames=[int(f) for f in bars],shadow_signals=signals,selected_strategies=['PRICE_ACTION'] if confirmed else [],reason='Price action confirmed' if confirmed else 'Price action not confirmed')
     return r
 
 def voting_observe(s,d,r):
