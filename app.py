@@ -369,50 +369,65 @@ def analyze(s,d,now):
     return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
 def analyze_basic(s,d,now):
-    # Middle system only: direct OHLC price action, no technical indicators.
+    # Middle only: regime-adaptive four-tool demo, closed candles.
     frames=FRAMES[d]
     with lock:
         bars={str(f):closed(s,f,now) for f in frames}
-        tick=prices.get(s)
-        live=state=='CONNECTED'
+        tick=prices.get(s); live=state=='CONNECTED'
     counts=[len(bars[str(f)]) for f in frames]
-    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='PRICE_ACTION_DEMO',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={})
-    if not live or not fresh_tick(tick,now):
-        return dict(r,reason='Waiting for fresh source price')
-    if min(counts)<35:
-        return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
-    def sign(x): return int(x>0)-int(x<0)
-    def read(b):
+    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='ADAPTIVE_DEMO',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={},tools=[],regime='LOADING')
+    if not live or not fresh_tick(tick,now): return dict(r,reason='Waiting for fresh source price')
+    if min(counts)<35: return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
+    def sign(v): return int(v>0)-int(v<0)
+    def assess(b):
+        x=features(b); prev=features(b[:-1]); c=[z[3] for z in b]
         o,h,l,p=b[-1]; span=h-l
-        if span<=0:return {},{},0
-        body=(p-o)/span; lower=(min(o,p)-l)/span; upper=(h-max(o,p))/span
-        recent=b[-5:]; prior=b[-21:-1]
-        hi=max(x[1] for x in prior); lo=min(x[2] for x in prior)
-        seq=sum(sign(x[3]-x[0]) for x in recent)
-        prev=b[-4:-1]
-        structure=1 if all(x[1]>y[1] and x[2]>y[2] for y,x in zip(prev,prev[1:])) else -1 if all(x[1]<y[1] and x[2]<y[2] for y,x in zip(prev,prev[1:])) else 0
-        breakout=1 if p>hi and body>=.5 else -1 if p<lo and body<=-.5 else 0
-        rejection=1 if l<=lo and p>lo and lower>=.4 and body>0 else -1 if h>=hi and p<hi and upper>=.4 and body<0 else 0
-        pressure=sum((x[3]-x[0])/(x[1]-x[2]) for x in recent if x[1]>x[2])/5
-        v=dict(body=sign(body) if abs(body)>=.5 else 0,wicks=1 if lower>=.45 and lower>2*upper else -1 if upper>=.45 and upper>2*lower else 0,sequence=sign(seq) if abs(seq)>=3 else 0,structure=structure,breakout=breakout,rejection=rejection,pressure=sign(pressure) if abs(pressure)>=.35 else 0)
-        return v,dict(body=body,lower_wick=lower,upper_wick=upper,support=lo,resistance=hi,pressure=pressure),span
-    data={f:read(b) for f,b in bars.items()}
-    if any(not x[0] for x in data.values()):return dict(r,reason='Flat candle')
-    v={f:x[0] for f,x in data.items()}
-    short,long=(str(f) for f in frames)
-    q=v[short]; z=v[long]
-    scores=[sum(q.values()),sum(z.values())]
-    direction=sign(scores[0])
-    # Require agreement of independent price-action context and entry trigger.
-    trigger=q['breakout'] or q['rejection'] or (q['body'] if q['sequence']==q['body'] and q['structure']==q['body'] else 0)
-    context=z['structure'] or z['sequence'] or z['rejection']
-    p=bars[short][-1][3]; span=data[short][2]
-    fresh_move=abs(tick['price']-p)<=.5*span and direction*(tick['price']-p)>=-.25*span
-    confirmed=direction!=0 and direction*scores[0]>=3 and direction*scores[1]>=2 and trigger==direction and context==direction and fresh_move
+        lo=min(z[2] for z in b[-21:-1]); hi=max(z[1] for z in b[-21:-1])
+        width=hi-lo
+        pos=(p-lo)/width if width>0 else .5
+        wick=((min(o,p)-l)-(h-max(o,p)))/span if span>0 else 0
+        pressure=sum((z[3]-z[0])/(z[1]-z[2]) if z[1]>z[2] else 0 for z in b[-5:])/5
+        stlo=min(z[2] for z in b[-14:]); sthi=max(z[1] for z in b[-14:])
+        st=100*(p-stlo)/(sthi-stlo) if sthi>stlo else 50
+        typical=[sum(z[1:4])/3 for z in b[-20:]]; mean=sum(typical)/20
+        dev=sum(abs(v-mean) for v in typical)/20
+        cci=(typical[-1]-mean)/(.015*dev) if dev else 0
+        return x, {
+            'EMA':(sign(x['ema_gap']),x['ema_gap']*100),
+            'MACD':(sign(x['macd_hist']),x['macd_hist']*100),
+            'ROC':(sign(x['roc']),x['roc']*100),
+            'RSI':(1 if x['rsi']<40 and x['rsi']>prev['rsi'] else -1 if x['rsi']>60 and x['rsi']<prev['rsi'] else 0,x['rsi']),
+            'Stochastic':(1 if st<30 and p>c[-2] else -1 if st>70 and p<c[-2] else 0,st),
+            'Bollinger':(1 if prev['band_z']<-1.5 and x['band_z']>prev['band_z'] else -1 if prev['band_z']>1.5 and x['band_z']<prev['band_z'] else 0,x['band_z']),
+            'CCI':(1 if cci<-80 and p>c[-2] else -1 if cci>80 and p<c[-2] else 0,cci),
+            'Support / Resistance':(1 if pos<=.25 and p>o else -1 if pos>=.75 and p<o else 0,pos*100),
+            'Wick rejection':(sign(wick) if abs(wick)>.3 else 0,wick*100),
+            'Candle pressure':(sign(pressure) if abs(pressure)>.2 else 0,pressure*100),
+            'Breakout':(x['structure'],x['structure']),
+            'Candle body':(sign(x['body']) if abs(x['body'])>.4 else 0,x['body']*100)
+        }
+    data={f:assess(b) for f,b in bars.items()}
+    short,long=map(str,(frames[0],frames[-1]))
+    x=data[short][0]; y=data[long][0]
+    if min(x['atr_pct'],y['atr_pct'])<=0: return dict(r,reason='No price movement')
+    if abs(x['band_z'])>=1.8 and x['adx']<25:
+        regime='REVERSAL'; names=['RSI','Bollinger','Wick rejection','Support / Resistance']
+    elif x['adx']>=25 and y['adx']>=20:
+        regime='TREND'; names=['EMA','MACD','Candle pressure','Breakout']
+    elif x['adx']<20:
+        regime='RANGE'; names=['Stochastic','CCI','Support / Resistance','Wick rejection']
+    else:
+        regime='TRANSITION'; names=['ROC','Candle body','Candle pressure','EMA']
+    q=data[short][1]; z=data[long][1]
+    v={k:q[k][0] if q[k][0]==z[k][0] else 0 for k in names}
+    buy=list(v.values()).count(1); sell=list(v.values()).count(-1)
+    direction=1 if buy>=3 and not sell else -1 if sell>=3 and not buy else 0
+    p=bars[short][-1][3]; span=bars[short][-1][1]-bars[short][-1][2]
+    if span<=0 or abs(tick['price']-p)>.5*span or direction*(tick['price']-p)<-.25*span: direction=0
     label='BUY' if direction>0 else 'SELL' if direction<0 else 'WAIT'
-    signals={f'{s}|{d}|PRICE_ACTION|IND:{f}:{k}':val for f,row in v.items() for k,val in row.items() if val}
-    vals=[val for row in v.values() for val in row.values()]
-    r.update(direction=label if confirmed else 'WAIT',buy=vals.count(1),sell=vals.count(-1),score=round(100*abs(sum(vals))/len(vals)),votes=v,features={f:x[1] for f,x in data.items()},frame_mode='DUAL',analysis_frames=[int(f) for f in bars],shadow_signals=signals,selected_strategies=['PRICE_ACTION'] if confirmed else [],reason='Price action confirmed' if confirmed else 'Price action not confirmed')
+    tools=[dict(name=k,value=round(q[k][1],5),context_value=round(z[k][1],5),vote=v[k]) for k in names]
+    signals={f'{s}|{d}|ADAPTIVE|IND:{k}':val for k,val in v.items() if val}
+    r.update(direction=label,regime=regime,tools=tools,buy=buy,sell=sell,score=25*max(buy,sell),votes={short:{k:q[k][0] for k in names},long:{k:z[k][0] for k in names}},features={f:t[0] for f,t in data.items()},shadow_signals=signals,selected_strategies=[regime] if direction else [],reason=regime+' | '+('Confirmed agreement' if direction else 'No confirmed agreement'))
     return r
 
 def voting_observe(s,d,r):
@@ -606,7 +621,7 @@ def demo(s,d):
         if not entry_ready(s,d,'ELITE' if source else 'MANUAL',tick,now): return jsonify(error='Waiting for 35 consecutive closed candles per frame'),409
         if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',tick['source_time']): return jsonify(error='One demo trade per system, pair and candle'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
-        snapshot=analyze(s,d,now)
+        snapshot=analyze(s,d,now) if source else analyze_basic(s,d,now)
         a.update(analysis=snapshot,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
         if source: a.update(elite_id=alert_id,signal_direction=source['direction'],elite_analysis=source)
         active[a['id']]=a; persist()
