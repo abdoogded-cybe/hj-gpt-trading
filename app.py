@@ -197,29 +197,55 @@ def restore_candles():
                             cache[s][f].setdefault(k,v)
     except (OSError,ValueError,TypeError,AttributeError): pass
 
-def historical():
-    restore_candles()
-    while True:
-        for f in HISTORY_FRAMES:
-            for s in SYMBOLS:
-                with lock:
-                    paused=time.time()<history_pause_until
-                    ready=len(closed(s,f,time.time()))>=35
-                if not paused and not ready: load(s,f)
-                time.sleep(0.5)
-        save_candles()
-        time.sleep(HISTORY_REFRESH)
+def valid_bar(c,k,f):
+    return c is not None and c[6]>=2 and c[4]-k<=2 and k+f-c[5]<=2 and c[7]<=2
+
+def repair_from_lower(s,f,k):
+    direct=cache[s][f].get(k)
+    if valid_bar(direct,k,f): return direct
+    # Reconstruct only from complete, contiguous, real lower-frame OHLC bars.
+    for step in (30,15,5):
+        if step>=f or f%step: continue
+        parts=[repair_from_lower(s,step,i) for i in range(k,k+f,step)]
+        if any(x is None for x in parts): continue
+        merged=[parts[0][0],max(x[1] for x in parts),min(x[2] for x in parts),parts[-1][3],parts[0][4],parts[-1][5],sum(x[6] for x in parts),max([x[7] for x in parts]+[b[4]-a[5] for a,b in zip(parts,parts[1:])])]
+        if valid_bar(merged,k,f):
+            cache[s][f][k]=merged
+            return merged
+    return None
 
 def closed(s,f,now):
-    # Only complete, contiguous bars; no synthetic flat candles.
-    source=cache[s][f if f<=60 else 60]; step=f if f<=60 else 60
+    # Require real, consecutive closed bars; never skip or fabricate a gap.
+    step=f if f<=60 else 60
     k=int(now//f)*f-f; out=[]
     for _ in range(60):
-        g=[source.get(i) for i in range(k,k+f,step)]
-        if any(c is None for c in g): break
-        if any(c[6]<2 or c[4]-i>2 or i+step-c[5]>2 or c[7]>2 for i,c in zip(range(k,k+f,step),g)): break
-        out.append((g[0][0],max(c[1] for c in g),min(c[2] for c in g),g[-1][3])); k-=f
+        g=[repair_from_lower(s,step,i) for i in range(k,k+f,step)]
+        if any(x is None for x in g): break
+        out.append((g[0][0],max(x[1] for x in g),min(x[2] for x in g),g[-1][3])); k-=f
     return out[::-1]
+
+def historical():
+    restore_candles()
+    last_attempt={}
+    # First warm up the cache, then repair only missing recent sequences.
+    while True:
+        for f in (5,15,60,30):
+            for s in SYMBOLS:
+                now=time.time()
+                with lock:
+                    paused=now<history_pause_until
+                    tick=prices.get(s)
+                    ready=len(closed(s,f,now))>=35
+                    key=(s,f)
+                    due=now-last_attempt.get(key,0)>=max(300,HISTORY_REFRESH//3)
+                    connected=state=='CONNECTED' and tick is not None and 0<=now-tick['received_at']<=5
+                    first=key not in last_attempt
+                if not paused and not ready and due and (first or connected):
+                    last_attempt[key]=now
+                    load(s,f)
+                    time.sleep(.5)
+        save_candles()
+        time.sleep(20)
 
 def ema(values,n):
     a=values[0]
