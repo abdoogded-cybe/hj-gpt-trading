@@ -348,11 +348,19 @@ def analyze(s,d,now):
     return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
 def analyze_basic(s,d,now):
-    r=analyze(s,d,now)
-    if not r.get('features'): return r
+    frames=FRAMES[d]
     with lock:
-        bars={str(f):closed(s,f,now) for f in FRAMES[d]}
-    if min(map(len,bars.values()))<35: return r
+        all_bars={str(f):closed(s,f,now) for f in frames}
+        tick=prices.get(s)
+        live=state=='CONNECTED'
+    counts=[len(all_bars[str(f)]) for f in frames]
+    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='VOTING_DEMO',selected_strategies=[])
+    if not live or not fresh_tick(tick,now):
+        return dict(r,reason='Waiting for fresh source price')
+    if len(all_bars[str(d)])<35:
+        return dict(r,reason='Waiting for 35 consecutive primary-frame candles')
+    bars={f:b for f,b in all_bars.items() if len(b)>=35}
+    r.update(features={f:features(b) for f,b in bars.items()},frame_mode='DUAL' if len(bars)==2 else 'PRIMARY_ONLY',analysis_frames=[int(f) for f in bars])
     v={}
     for f,b in bars.items():
         x=r['features'][f]; c=[a[3] for a in b]; p=c[-1]
@@ -378,7 +386,7 @@ def analyze_basic(s,d,now):
     if any(x['atr_pct']<=0 for x in r['features'].values()): direction='WAIT'
     r.update(direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,
         elite_candidate=False,strategy='VOTING_DEMO',selected_strategies=['VOTING'] if direction!='WAIT' else [],
-        reason='Demo majority vote: '+str(buy)+' BUY / '+str(sell)+' SELL / '+str(n-buy-sell)+' neutral')
+        reason=r['frame_mode']+' | Demo majority vote: '+str(buy)+' BUY / '+str(sell)+' SELL / '+str(n-buy-sell)+' neutral')
     return r
 
 def candle_key(s,d,kind,now):
