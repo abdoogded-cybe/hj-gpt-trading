@@ -45,19 +45,20 @@ active={}
 elite_stats={k:0 for k in stats}
 auto_stats={k:0 for k in stats}
 pattern_stats={k:0 for k in stats}
+pattern_breakdown={}
 used_candles=set()
 pattern_signals={}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
-    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); used_candles.update(saved.get('used_candles',[]))
+    history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
 except (OSError,ValueError,TypeError): pass
 
 def settle():
@@ -69,7 +70,12 @@ def settle():
             if tick is None and now<a['deadline']+5: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
-            a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]; persist()
+            a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
+            if a['kind']=='PATTERN':
+                for name in set(a.get('analysis',{}).get('patterns') or [a.get('analysis',{}).get('pattern','UNKNOWN')]):
+                    key=f'{name}|{a["asset"]}|{a["duration"]}'
+                    row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
+            persist()
 
 
 def ingest(s,p,t):
@@ -353,28 +359,59 @@ def reserve_demo(s,d,kind,now):
     used_candles.add(key)
     return True
 
+# Experimental definitions adapted for continuous OTC bars (no gap requirement).
+# Names reference TA-Lib's public pattern catalog; not a reproduction of its algorithms.
+def detect_patterns(b):
+    def metrics(x):
+        o,h,l,p=x; span=h-l
+        return abs(p-o),span,min(o,p)-l,h-max(o,p)
+    a,z=b[-2:]; q=b[-3]; o,h,l,p=z
+    body,span,lower,upper=metrics(z)
+    if span<=0:return [],[]
+    typical=sum(metrics(x)[0] for x in b[-13:-3])/10
+    if typical<=0:return [],[]
+    atr=features(b)['atr_pct']*p
+    if atr<=0:return [],[]
+    prior=b[-21:-3]; lo=min(x[2] for x in prior); hi=max(x[1] for x in prior)
+    trend=b[-4][3]-b[-9][3]
+    bottom=min(x[2] for x in b[-3:])<=lo+.5*atr and trend<0
+    top=max(x[1] for x in b[-3:])>=hi-.5*atr and trend>0
+    bull=p>o; bear=p<o; ab,ar,al,au=metrics(a); qb,qr,ql,qu=metrics(q)
+    matches=[]; neutral=[]
+    def add(name,direction,condition):
+        if condition:matches.append((name,direction))
+    add('BULLISH_ENGULFING','BUY',bottom and a[3]<a[0] and bull and o<=a[3] and p>=a[0] and body>=ab)
+    add('BEARISH_ENGULFING','SELL',top and a[3]>a[0] and bear and o>=a[3] and p<=a[0] and body>=ab)
+    add('HAMMER','BUY',bottom and lower>=2*max(body,span*.05) and upper<=span*.2)
+    add('SHOOTING_STAR','SELL',top and upper>=2*max(body,span*.05) and lower<=span*.2)
+    add('INVERTED_HAMMER','BUY',bottom and bull and upper>=2*max(body,span*.05) and lower<=span*.2)
+    add('HANGING_MAN','SELL',top and bear and lower>=2*max(body,span*.05) and upper<=span*.2)
+    add('MORNING_STAR','BUY',bottom and q[3]<q[0] and qb>=typical and ab<=qb*.35 and bull and p>(q[0]+q[3])/2)
+    add('EVENING_STAR','SELL',top and q[3]>q[0] and qb>=typical and ab<=qb*.35 and bear and p<(q[0]+q[3])/2)
+    add('BULLISH_HARAMI','BUY',bottom and a[3]<a[0] and bull and ab>=typical and body<=ab*.5 and a[3]<=o<p<=a[0])
+    add('BEARISH_HARAMI','SELL',top and a[3]>a[0] and bear and ab>=typical and body<=ab*.5 and a[0]<=p<o<=a[3])
+    add('PIERCING','BUY',bottom and a[3]<a[0] and bull and o<=a[3] and (a[0]+a[3])/2<p<a[0])
+    add('DARK_CLOUD','SELL',top and a[3]>a[0] and bear and o>=a[3] and a[0]<p<(a[0]+a[3])/2)
+    add('THREE_WHITE_SOLDIERS','BUY',trend>0 and all(x[3]>x[0] and metrics(x)[0]>=typical*.7 for x in (q,a,z)) and q[3]<a[3]<p)
+    add('THREE_BLACK_CROWS','SELL',trend<0 and all(x[3]<x[0] and metrics(x)[0]>=typical*.7 for x in (q,a,z)) and q[3]>a[3]>p)
+    add('BULLISH_MARUBOZU','BUY',trend>0 and bull and body>=typical and body>=span*.9)
+    add('BEARISH_MARUBOZU','SELL',trend<0 and bear and body>=typical and body>=span*.9)
+    if body<=span*.1:neutral.append('DOJI')
+    if body<=span*.3 and lower>=span*.25 and upper>=span*.25:neutral.append('SPINNING_TOP')
+    if body<=span*.1 and lower>=span*.4 and upper>=span*.4:neutral.append('LONG_LEGGED_DOJI')
+    if body<=span*.3 and lower>=body*2 and upper>=body*2:neutral.append('HIGH_WAVE')
+    return matches,neutral
+
 def pattern_analysis(s,d,now):
     with lock:
-        b=closed(s,d,now)
-        tick=prices.get(s)
-        live=state=='CONNECTED'
-    r={'direction':'WAIT','duration':d,'pattern':'NONE','count':len(b)}
-    if not live or not tick or not 0<=now-tick['received_at']<=2 or len(b)<35: return r
-    a,z=b[-2:]
-    o,h,l,p=z
-    span=h-l
-    if span<=0:return r
-    body=abs(p-o); lower=min(o,p)-l; upper=h-max(o,p)
-    prior=b[-21:-1]; lo=min(x[2] for x in prior); hi=max(x[1] for x in prior)
-    atr=features(b)['atr_pct']*p
-    if atr<=0:return r
-    near_lo=l<=lo+.5*atr; near_hi=h>=hi-.5*atr
-    bull=a[3]<a[0] and p>o and o<=a[3] and p>=a[0]
-    bear=a[3]>a[0] and p<o and o>=a[3] and p<=a[0]
-    if near_lo and (bull or (p>o and lower>=2*max(body,span*.05) and upper<=span*.25)):
-        r.update(direction='BUY',pattern='BULLISH_ENGULFING' if bull else 'HAMMER')
-    elif near_hi and (bear or (p<o and upper>=2*max(body,span*.05) and lower<=span*.25)):
-        r.update(direction='SELL',pattern='BEARISH_ENGULFING' if bear else 'SHOOTING_STAR')
+        b=closed(s,d,now); tick=prices.get(s); live=state=='CONNECTED'
+    r={'direction':'WAIT','duration':d,'pattern':'NONE','patterns':[],'neutral':[],'count':len(b)}
+    if not live or not tick or not 0<=now-tick['received_at']<=2 or len(b)<35:return r
+    matches,neutral=detect_patterns(b)
+    r['neutral']=neutral
+    if len({x[1] for x in matches})==1 and not neutral:
+        r.update(direction=matches[0][1],pattern=matches[0][0],patterns=[x[0] for x in matches])
+    elif matches or neutral:r['pattern']='WAIT: '+', '.join([x[0] for x in matches]+neutral)
     return r
 
 def open_system_demo(s,d,r,kind):
@@ -479,17 +516,19 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
+        pattern_breakdown.clear()
         for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
 @app.route('/api/v7/reset',methods=['POST'])
 def reset():
     with lock:
+        pattern_breakdown.clear()
         for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
