@@ -371,32 +371,46 @@ def experimental_strategies(bs, fs, trend):
             result['RANGE']='SELL'
     return result
 
+ELITE_SYMBOL='AUDUSD_otc'
+elite_scans={}
+def elite_second_scanner(short,long,tick,direction):
+    # Independent candle geometry and price-location check (not another EMA/MACD/RSI vote).
+    o,h,l,c=short[-1]
+    span=h-l
+    atr=sum(max(z[1]-z[2],abs(z[1]-p[3]),abs(z[2]-p[3])) for p,z in zip(short[-15:-1],short[-14:]))/14
+    if atr<=0 or span<=0:return False,'No usable price range'
+    sign=1 if direction=='BUY' else -1
+    if sign*(c-o)<=0 or abs(c-o)<.15*atr:return False,'No directional closed candle'
+    if span>2.2*atr:return False,'Overextended candle'
+    drift=sign*(tick['price']-c)
+    if drift<-.25*atr or drift>.4*atr:return False,'Price moved away from confirmation'
+    prior=long[-10:-1]
+    ceiling=max(z[1] for z in prior)
+    floor=min(z[2] for z in prior)
+    # Avoid chasing a large overshoot of the previous price range.
+    if direction=='BUY' and tick['price']>ceiling+1.25*atr or direction=='SELL' and tick['price']<floor-1.25*atr:
+        return False,'Price beyond recent range'
+    return True,'Closed candle and price location confirmed'
+
 def analyze(s,d,now):
     frames=FRAMES[d]
+    result=dict(duration=d,frames=frames,counts=[],required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='ELITE_3_SCAN',scanner1='WAIT',scanner2='WAIT',scanner2_reason='Awaiting first scanner',votes={},buy=0,sell=0,score=0,selected_strategies=[])
+    if s!=ELITE_SYMBOL:return dict(result,reason='Elite monitors AUD/USD OTC only')
     with lock:
         bs=[closed(s,f,now) for f in frames]; tick=prices.get(s); live=state=='CONNECTED'
-    result={'duration':d,'frames':frames,'counts':[len(b) for b in bs],'required_candles':35,'direction':'WAIT','elite_candidate':False,'mode':'DEMO','strategy':'V8_RULES'}
-    if not live or not fresh_tick(tick,now) or min(map(len,bs))<35: return dict(result,reason='Waiting for 35 fresh contiguous candles per frame')
+    result['counts']=[len(b) for b in bs]
+    if not live or not fresh_tick(tick,now) or min(map(len,bs))<35:return dict(result,reason='Waiting for 35 fresh contiguous candles per frame')
     fs={str(f):features(b) for f,b in zip(frames,bs)}
-    v={f:votes(x) for f,x in fs.items()}
-    allv=[x for q in v.values() for x in q.values()]
-    buy=allv.count(1); sell=allv.count(-1); n=len(allv)
-    direction='BUY' if buy>=math.ceil(n*.67) and not sell else 'SELL' if sell>=math.ceil(n*.67) and not buy else 'WAIT'
-    filters=[]
-    for x in fs.values():
-        if x['adx']<20: filters.append('Weak trend')
-        if x['atr_pct']<=0: filters.append('No volatility')
-        if abs(x['band_z'])>2.5: filters.append('Extended price')
-        if direction=='BUY' and x['rsi']>=72 or direction=='SELL' and x['rsi']<=28: filters.append('Extended RSI')
-    if filters: direction='WAIT'
-    elite=direction!='WAIT' and max(buy,sell)>=math.ceil(n*.83) and all(x['adx']>=25 for x in fs.values())
-    strategies=experimental_strategies(bs,fs,direction)
-    chosen=[k for k,value in strategies.items() if value!='WAIT']
-    directions={strategies[k] for k in chosen}
-    direction=next(iter(directions)) if len(directions)==1 else 'WAIT'
-    elite=elite and direction==strategies['TREND'] and direction!='WAIT'
-    reason=('Experimental '+ '+'.join(chosen)+' | not win probability') if direction!='WAIT' else ('Conflicting strategies' if len(directions)>1 else ('No strategy confirmed | '+', '.join(sorted(set(filters))) if filters else 'No strategy confirmed'))
-    return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
+    x=fs[str(frames[0])]
+    v={'EMA':1 if x['ema_gap']>0 else -1 if x['ema_gap']<0 else 0,'MACD':1 if x['macd_hist']>0 else -1 if x['macd_hist']<0 else 0,'RSI':1 if 52<x['rsi']<72 else -1 if 28<x['rsi']<48 else 0}
+    buy=list(v.values()).count(1); sell=list(v.values()).count(-1)
+    first='BUY' if buy>=2 else 'SELL' if sell>=2 else 'WAIT'
+    result.update(votes=v,features=fs,buy=buy,sell=sell,score=round(100*max(buy,sell)/3),scanner1=first)
+    if first=='WAIT':return dict(result,reason='No two-of-three agreement')
+    ok,reason=elite_second_scanner(bs[0],bs[1],tick,first)
+    result.update(scanner2=first if ok else 'WAIT',scanner2_reason=reason)
+    if not ok:return dict(result,reason='Scanner 2: '+reason)
+    return dict(result,direction=first,elite_candidate=True,selected_strategies=['ELITE_3_SCAN'],strategies={'ELITE_3_SCAN':first},reason='2/3 indicator agreement + independent scanner; demo only')
 
 def analyze_indicators(s,d,now):
     # Middle only: regime-adaptive four-tool demo, closed candles.
@@ -769,6 +783,7 @@ def open_system_demo(s,d,r,kind):
         if current['direction']!=r['direction'] or (kind=='ELITE' and not current['elite_candidate']): return None
         if kind=='PATTERN' and (current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns')):return None
         r=current
+        if kind=='ELITE' and any(a['kind']=='ELITE' for a in active.values()):return None
         if not reserve_demo(s,d,kind,tick['source_time']):return None
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
@@ -802,7 +817,10 @@ def monitor():
                     with lock: pattern_signals[f'{s}|{d}']=dict(pr,asset=s)
                     pattern_observe(s,d,pr)
                     open_system_demo(s,d,pr,'PATTERN')
-                candidates=[analyze(s,d,now) for d in FRAMES]; candidates=[r for r in candidates if r['elite_candidate']]
+                if s!=ELITE_SYMBOL:continue
+                scanned=[analyze(s,d,now) for d in FRAMES]
+                with lock: elite_scans.update({r['duration']:dict(r,asset=s) for r in scanned})
+                candidates=[r for r in scanned if r['elite_candidate']]
                 if not candidates or len({r['direction'] for r in candidates})!=1: continue
                 r=max(candidates,key=lambda x:(len(x['frames']),x['duration']))
                 with lock:
@@ -875,9 +893,11 @@ def demo(s,d):
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
         if alert_id and not source: return jsonify(error='Elite alert expired'),409
         if not entry_ready(s,d,'ELITE' if source else 'MANUAL',tick,now): return jsonify(error='Waiting for 35 consecutive closed candles per frame'),409
+        snapshot=analyze(s,d,now) if source else analyze_basic(s,d,now)
+        if source and (s!=ELITE_SYMBOL or direction!=source['direction'] or not snapshot['elite_candidate'] or snapshot['direction']!=direction): return jsonify(error='Elite scanners no longer confirm this direction'),409
+        if source and any(a['kind']=='ELITE' for a in active.values()): return jsonify(error='Elite demo already active'),409
         if not reserve_demo(s,d,'ELITE' if source else 'MANUAL',tick['source_time']): return jsonify(error='One demo trade per system, pair and candle'),409
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=direction,created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='ELITE' if source else 'MANUAL',result='PENDING')
-        snapshot=analyze(s,d,now) if source else analyze_basic(s,d,now)
         a.update(analysis=snapshot,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'],strategy_labels=[k for k,v in snapshot.get('strategies',{}).items() if v==direction])
         if source: a.update(elite_id=alert_id,signal_direction=source['direction'],elite_analysis=source)
         active[a['id']]=a; persist()
@@ -889,7 +909,7 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
