@@ -55,17 +55,21 @@ strategy_demo_stats={}
 voting_pending={}
 used_candles=set()
 pattern_signals={}
+pattern_context_stats={k:0 for k in stats}
+pattern_trials={}
+pattern_pending={}
 STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'pattern_context_stats':pattern_context_stats,'pattern_trials':pattern_trials,'pattern_pending':pattern_pending,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
+    pattern_context_stats.update(saved.get('pattern_context_stats',{})); pattern_trials.update(saved.get('pattern_trials',{})); pattern_pending.update(saved.get('pattern_pending',{}))
     voting_samples.update(saved.get('voting_samples',{})); strategy_trials.update(saved.get('strategy_trials',{})); strategy_demo_stats.update(saved.get('strategy_demo_stats',{})); voting_pending.update(saved.get('voting_pending',{}))
 except (OSError,ValueError,TypeError): pass
 
@@ -90,7 +94,9 @@ def settle():
             if a['kind']=='PATTERN':
                 names=sorted(set(a.get('analysis',{}).get('patterns') or [a.get('analysis',{}).get('pattern','UNKNOWN')]))
                 group='SOLO' if len(names)==1 else 'COMBO'
-                key=f'{group}: {" + ".join(names)}|{a["asset"]}|{a["duration"]}'
+                version=a.get('analysis',{}).get('pattern_engine')
+                if version=='CONTEXT': pattern_context_stats[result]+=1
+                key=f'{group}: {"CONTEXT · " if version=="CONTEXT" else ""}{" + ".join(names)}|{a["asset"]}|{a["duration"]}'
                 row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
         changed=False
@@ -111,6 +117,15 @@ def settle():
                     series.append(int(signal==actual))
                     del series[:-120]
             del voting_pending[key]; changed=True
+        for key,a in list(pattern_pending.items()):
+            if now<a['deadline']: continue
+            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
+            if tick is None and now<a['deadline']+10: continue
+            actual=None if tick is None else 0 if tick['price']==a['entry'] else 1 if tick['price']>a['entry'] else -1
+            outcome=None if actual is None else 0 if actual==0 else int(actual==a['signal'])*2-1
+            for name in a['keys']:
+                record_trial(pattern_trials.setdefault(name,empty_trial()),outcome)
+            del pattern_pending[key]; changed=True
         if changed: persist()
 
 
@@ -660,17 +675,99 @@ def detect_patterns(b):
     if body<=span*.3 and lower>=body*2 and upper>=body*2:neutral.append('HIGH_WAVE')
     return matches,neutral
 
+# Fixed, prospective demo rules; weak historical candidates remain in shadow.
+PATTERN_SHADOW_ONLY={'INVERTED_HAMMER','PIERCING','BULLISH_ENGULFING'}
+PATTERN_CONTINUATION={'THREE_WHITE_SOLDIERS','THREE_BLACK_CROWS','BULLISH_MARUBOZU','BEARISH_MARUBOZU'}
+
+def pattern_candidate(b):
+    matches,neutral=detect_patterns(b)
+    if len({v for _,v in matches})!=1 or neutral:return None,neutral,matches
+    return dict(direction=matches[0][1],patterns=[k for k,_ in matches],pattern=matches[0][0]),neutral,matches
+
+def pattern_context(b,candidate):
+    # b[-2] is the pattern candle, b[-1] is the subsequently CLOSED confirmation.
+    o,h,l,c=b[-2]; co,ch,cl,cc=b[-1]
+    prior=b[-23:-4]
+    scale=sum(max(q[1]-q[2],abs(q[1]-p[3]),abs(q[2]-p[3])) for p,q in zip(b[-18:-4],b[-17:-3]))/14
+    if scale<=0:return False,'FLAT','No measurable range',0
+    early=prior[:9]; recent=prior[9:]
+    eh,el=max(x[1] for x in early),min(x[2] for x in early)
+    rh,rl=max(x[1] for x in recent),min(x[2] for x in recent)
+    trend=1 if rh>eh+.2*scale and rl>el+.2*scale else -1 if rh<eh-.2*scale and rl<el-.2*scale else 0
+    regime='UPTREND' if trend==1 else 'DOWNTREND' if trend==-1 else 'RANGE'
+    hi,lo=max(eh,rh),min(el,rl)
+    direction=1 if candidate['direction']=='BUY' else -1
+    continuation=all(k in PATTERN_CONTINUATION for k in candidate['patterns'])
+    # Confirmation must close in direction beyond the body; excessive range is excluded.
+    span=ch-cl
+    if span<.25*scale or span>2.5*scale or (h-l)>3*scale or (hi-lo)<2*scale:
+        return False,regime,'Volatility filter',scale
+    if direction*(cc-co)<.15*scale or direction*(cc-c)<.1*scale:
+        return False,regime,'Confirmation candle rejected',scale
+    if direction==1 and cc<max(o,c) or direction==-1 and cc>min(o,c):
+        return False,regime,'Confirmation did not clear pattern body',scale
+    if continuation:
+        if trend!=direction:return False,regime,'Structure does not support continuation',scale
+        if direction==1 and h>hi and cc<hi or direction==-1 and l<lo and cc>lo:
+            return False,regime,'Failed breakout',scale
+        if direction==1 and cc>hi+1.5*scale or direction==-1 and cc<lo-1.5*scale:
+            return False,regime,'Overextended continuation',scale
+    else:
+        # A reversal must reject a pre-existing level; a level sweep must reclaim it.
+        near=min(x[2] for x in b[-4:-1])<=lo+.65*scale if direction==1 else max(x[1] for x in b[-4:-1])>=hi-.65*scale
+        reclaim=cc>=lo+.1*scale if direction==1 else cc<=hi-.1*scale
+        if not (near and reclaim):return False,regime,'No confirmed support/resistance rejection',scale
+        if trend==-direction and (cc-c)*direction<.35*scale:
+            return False,regime,'Weak countertrend confirmation',scale
+    return True,regime,'Closed confirmation + structure + level/volatility',scale
+
 def pattern_analysis(s,d,now):
     with lock:
         b=closed(s,d,now); tick=prices.get(s); live=state=='CONNECTED'
-    r={'direction':'WAIT','duration':d,'pattern':'NONE','patterns':[],'neutral':[],'count':len(b)}
+    r={'direction':'WAIT','duration':d,'pattern':'NONE','patterns':[],'neutral':[],'count':len(b),'pattern_engine':'CONTEXT','regime':'LOADING','reason':'Waiting for 35 consecutive closed candles and fresh prices'}
     if not live or not fresh_tick(tick,now) or len(b)<35:return r
-    matches,neutral=detect_patterns(b)
-    r['neutral']=neutral
-    if len({x[1] for x in matches})==1 and not neutral:
-        r.update(direction=matches[0][1],pattern=matches[0][0],patterns=[x[0] for x in matches])
-    elif matches or neutral:r['pattern']='WAIT: '+', '.join([x[0] for x in matches]+neutral)
+    raw,neutral,matches=pattern_candidate(b)
+    previous,_,_=pattern_candidate(b[:-1])
+    r.update(neutral=neutral,baseline=raw,pattern_candle=int(now//d)*d-2*d,reason='Waiting for closed confirmation candle')
+    if not previous:
+        if raw:r.update(pattern=raw['pattern'],patterns=raw['patterns'])
+        return r
+    eligible,regime,reason,scale=pattern_context(b,previous)
+    r.update(pattern=previous['pattern'],patterns=previous['patterns'],regime=regime,reason=reason)
+    if not eligible:return r
+    if abs(tick['price']-b[-1][3])>.5*scale or (tick['price']-b[-1][3])*(1 if previous['direction']=='BUY' else -1)<-.25*scale:
+        r['reason']='Entry price drift'; return r
+    r['context_candidate']=previous
+    if any(k in PATTERN_SHADOW_ONLY for k in previous['patterns']):
+        r['reason']='Historical weak model: shadow only'; return r
+    r['direction']=previous['direction']
     return r
+
+def pattern_observe(s,d,r):
+    # Same entry/expiry methodology as the pattern demo; independent frozen baseline and context research.
+    now=time.time()
+    with lock:
+        tick=prices.get(s)
+        if not entry_ready(s,d,'PATTERN',tick,now):return
+        snapshot=pattern_analysis(s,d,now)
+        changed=False
+        for model,candidate in [('BASELINE',snapshot.get('baseline')),('CONTEXT',snapshot.get('context_candidate'))]:
+            if not candidate:continue
+            key=f'{model}|{s}|{d}|{int(tick["source_time"]//d)*d}'
+            marker='PATTERN_SHADOW|'+key
+            if marker in used_candles or key in pattern_pending:continue
+            if len(pattern_pending)>=200:continue
+            if any(k.startswith(f'{model}|{s}|{d}|') for k in pattern_pending):continue
+            cutoff=now-86400
+            used_candles.intersection_update(k for k in list(used_candles) if int(k.rsplit('|',1)[1])>=cutoff)
+            names=' + '.join(sorted(set(candidate['patterns'])))
+            prefix=f'{model}|{s}|{d}|{names}'
+            regime=snapshot.get('regime','UNKNOWN')
+            keys=[prefix]
+            if model=='CONTEXT':keys.append(prefix+'|'+regime)
+            pattern_pending[key]=dict(asset=s,duration=d,deadline=tick['source_time']+d,entry=tick['price'],signal=1 if candidate['direction']=='BUY' else -1,keys=keys)
+            used_candles.add(marker); changed=True
+        if changed:persist()
 
 def entry_ready(s,d,kind,tick,now):
     # Called under lock, use source clock and never bypass closed-bar readiness.
@@ -686,6 +783,7 @@ def open_system_demo(s,d,r,kind):
         # Recheck the same strategy on the current candle snapshot.
         current=pattern_analysis(s,d,now) if kind=='PATTERN' else analyze(s,d,now)
         if current['direction']!=r['direction'] or (kind=='ELITE' and not current['elite_candidate']): return None
+        if kind=='PATTERN' and (current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns')):return None
         r=current
         if not reserve_demo(s,d,kind,tick['source_time']):return None
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
@@ -718,6 +816,7 @@ def monitor():
                     except Exception as e: print('middle research:',type(e).__name__,flush=True)
                     pr=pattern_analysis(s,d,now)
                     with lock: pattern_signals[f'{s}|{d}']=dict(pr,asset=s)
+                    pattern_observe(s,d,pr)
                     open_system_demo(s,d,pr,'PATTERN')
                 candidates=[analyze(s,d,now) for d in FRAMES]; candidates=[r for r in candidates if r['elite_candidate']]
                 if not candidates or len({r['direction'] for r in candidates})!=1: continue
@@ -806,12 +905,13 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
         pattern_breakdown.clear()
+        for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
@@ -820,6 +920,7 @@ def clear():
 def reset():
     with lock:
         pattern_breakdown.clear()
+        for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
@@ -837,4 +938,5 @@ def short_api():
     ensure(); now=time.time()
     with lock:return jsonify({s:{str(f):{'count':len(closed(s,f,now)),'candles':[dict(zip(('open','high','low','close'),b)) for b in closed(s,f,now)]} for f in TFS} for s in SYMBOLS})
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','10000')))
+
 
