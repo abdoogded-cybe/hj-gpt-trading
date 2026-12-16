@@ -8,6 +8,9 @@ HEADERS={'Authorization':'Bearer '+KEY}
 SYMBOLS=['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc']
 FRAMES={15:(5,15),30:(15,30),60:(15,60),120:(60,120),180:(60,180),300:(60,300)}
 TFS=(5,15,30,60,120,180,300)
+# Middle demo uses 15s closed bars and 60s context for 15s expiry.
+# Expiry is independent of the analysis timeframe. Elite is unchanged.
+MIDDLE_FRAMES={**FRAMES,15:(15,60)}
 lock=threading.RLock(); started=False; state='CONNECTING'
 prices={}; ticks={s:deque(maxlen=20000) for s in SYMBOLS}
 cache={s:{f:{} for f in TFS} for s in SYMBOLS}
@@ -73,7 +76,8 @@ def settle():
     with lock:
         for ident,a in list(active.items()):
             if now<a['deadline']: continue
-            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
+            window=2 if a['kind'] in ('AUTO','MANUAL') else 5
+            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+window),None)
             if tick is None and now<a['deadline']+10: continue
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
@@ -87,7 +91,7 @@ def settle():
         changed=False
         for key,a in list(voting_pending.items()):
             if now<a['deadline']: continue
-            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+5),None)
+            tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+2),None)
             if tick is None and now<a['deadline']+10: continue
             if tick and tick['price']!=a['entry']:
                 actual=1 if tick['price']>a['entry'] else -1
@@ -370,12 +374,12 @@ def analyze(s,d,now):
 
 def analyze_basic(s,d,now):
     # Middle only: regime-adaptive four-tool demo, closed candles.
-    frames=FRAMES[d]
+    frames=MIDDLE_FRAMES[d]
     with lock:
         bars={str(f):closed(s,f,now) for f in frames}
         tick=prices.get(s); live=state=='CONNECTED'
     counts=[len(bars[str(f)]) for f in frames]
-    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='ADAPTIVE_DEMO',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={},tools=[],regime='LOADING')
+    r=dict(duration=d,frames=frames,counts=counts,required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='ADAPTIVE3_DEMO',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={},tools=[],regime='LOADING')
     if not live or not fresh_tick(tick,now): return dict(r,reason='Waiting for fresh source price')
     if min(counts)<35: return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
     def sign(v): return int(v>0)-int(v<0)
@@ -426,24 +430,40 @@ def analyze_basic(s,d,now):
         'RANGE': ['Stochastic','CCI','Support / Resistance','Wick rejection','RSI','Bollinger'],
         'TRANSITION': ['ROC','Candle body','Candle pressure','EMA','Wick rejection','Breakout']
     }[regime]
-    def sample_key(k): return f'{s}|{d}|ADAPTIVE2|{regime}|IND:{k}'
+    def sample_key(k): return f'{s}|{d}|ADAPTIVE3|{regime}|IND:{k}'
     with lock:
         samples={k:list(voting_samples.get(sample_key(k),[])) for k in candidates}
-    # Keep baseline selection until all candidates have enough observations.
-    if all(len(samples[k])>=40 for k in candidates):
-        def rank(k):
-            a=samples[k][-60:]
-            return (sum(a)+5)/(len(a)+10)
-        names=sorted(candidates,key=rank,reverse=True)[:4]
-    v={k:q[k][0] if q[k][0]==z[k][0] else 0 for k in names}
+    # Compare every directional tool independently, even when the ensemble abstains.
+    # Do not let a rarely-triggered candidate prevent all others from being evaluated.
+    eligible=[k for k in candidates if len(samples[k])>=40]
+    def rank(k):
+        a=samples[k][-60:]
+        n=len(a)
+        if not n: return 0
+        # Wilson lower bound, a conservative ranking, not a probability forecast.
+        p=sum(a)/n; z=1.96
+        return (p+z*z/(2*n)-z*math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n)
+    if len(eligible)>=4:
+        names=sorted(eligible,key=rank,reverse=True)[:4]
+    # The longer frame provides context, not a duplicated requirement for every tool.
+    v={k:q[k][0] for k in names}
     buy=list(v.values()).count(1); sell=list(v.values()).count(-1)
     direction=1 if buy>=3 and not sell else -1 if sell>=3 and not buy else 0
+    context=sum(z[k][0] for k in names)
+    reason='No 3-of-4 directional agreement'
+    if direction:
+        if direction*context<0:
+            direction=0; reason='Opposing context'
+        else:
+            reason='Directional agreement; context not opposing'
     p=bars[short][-1][3]; span=bars[short][-1][1]-bars[short][-1][2]
-    if span<=0 or abs(tick['price']-p)>.5*span or direction*(tick['price']-p)<-.25*span: direction=0
+    if direction and (span<=0 or abs(tick['price']-p)>.5*span or direction*(tick['price']-p)<-.25*span):
+        direction=0; reason='Price moved away from closed candle'
     label='BUY' if direction>0 else 'SELL' if direction<0 else 'WAIT'
-    tools=[dict(name=k,value=round(q[k][1],5),context_value=round(z[k][1],5),vote=v[k]) for k in names]
-    signals={sample_key(k):q[k][0] for k in candidates if q[k][0] and q[k][0]==z[k][0]}
-    r.update(direction=label,regime=regime,tools=tools,buy=buy,sell=sell,score=25*max(buy,sell),votes={short:{k:q[k][0] for k in names},long:{k:z[k][0] for k in names}},features={f:t[0] for f,t in data.items()},shadow_signals=signals,selected_strategies=[regime] if direction else [],reason=regime+' | '+('Confirmed agreement' if direction else 'No confirmed agreement'))
+    tools=[dict(name=k,value=round(q[k][1],5),context_value=round(z[k][1],5),vote=v[k],samples=len(samples[k]),wins=sum(samples[k])) for k in names]
+    signals={sample_key(k):q[k][0] for k in candidates if q[k][0]}
+    research=[dict(name=k,n=len(samples[k]),wins=sum(samples[k])) for k in candidates]
+    r.update(source_time=tick['source_time'],direction=label,regime=regime,tools=tools,buy=buy,sell=sell,score=25*max(buy,sell),votes={short:{k:q[k][0] for k in names},long:{k:z[k][0] for k in names}},features={f:t[0] for f,t in data.items()},shadow_signals=signals,research=research,selected_strategies=[regime] if direction else [],reason=regime+' | '+reason)
     return r
 
 def voting_observe(s,d,r):
@@ -451,12 +471,16 @@ def voting_observe(s,d,r):
     with lock:
         tick=prices.get(s)
         if not r.get('shadow_signals') or not entry_ready(s,d,'AUTO',tick,now): return
+        if r.get('source_time')!=tick['source_time']: return
+        if any(a['asset']==s and a.get('duration')==d and a['deadline']>now for a in voting_pending.values()): return
         key=f'{s}|{d}|{int(tick["source_time"]//d)*d}'
         marker='VOTING_SHADOW|'+key
         if marker in used_candles or key in voting_pending: return
         if len(voting_pending)>=500: return
+        cutoff=now-86400
+        used_candles.intersection_update(k for k in list(used_candles) if int(k.rsplit('|',1)[1])>=cutoff)
         used_candles.add(marker)
-        voting_pending[key]=dict(asset=s,deadline=tick['source_time']+d,entry=tick['price'],signals=r['shadow_signals'])
+        voting_pending[key]=dict(asset=s,duration=d,deadline=tick['source_time']+d,entry=tick['price'],signals=r['shadow_signals'])
         persist()
 
 def candle_key(s,d,kind,now):
@@ -531,7 +555,7 @@ def pattern_analysis(s,d,now):
 def entry_ready(s,d,kind,tick,now):
     # Called under lock, use source clock and never bypass closed-bar readiness.
     if state!='CONNECTED' or not fresh_tick(tick,now): return False
-    frames=(d,) if kind=='PATTERN' else FRAMES[d]
+    frames=(d,) if kind=='PATTERN' else MIDDLE_FRAMES[d] if kind in ('AUTO','MANUAL') else FRAMES[d]
     return all(int(tick['source_time']//f)==int(now//f) and len(closed(s,f,tick['source_time']))>=35 for f in frames)
 
 def open_system_demo(s,d,r,kind):
@@ -554,7 +578,7 @@ def open_auto_demo(s,d,first,second):
         tick=prices.get(s)
         if not entry_ready(s,d,'AUTO',tick,now): return
         current=analyze_basic(s,d,now)
-        if second['direction'] not in ('BUY','SELL') or current['direction']!=second['direction']: return
+        if first['direction']!=second['direction'] or second['direction'] not in ('BUY','SELL') or current['direction']!=second['direction']: return
         second=dict(second,counts=current['counts'],entry_check=current)
         if not reserve_demo(s,d,'AUTO',tick['source_time']): return
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
@@ -568,6 +592,8 @@ def monitor():
             now=time.time()
             for s in SYMBOLS:
                 for d in (15,60):
+                    try: voting_observe(s,d,analyze_basic(s,d,time.time()))
+                    except Exception as e: print('middle research:',type(e).__name__,flush=True)
                     pr=pattern_analysis(s,d,now)
                     with lock: pattern_signals[f'{s}|{d}']=dict(pr,asset=s)
                     open_system_demo(s,d,pr,'PATTERN')
@@ -604,18 +630,24 @@ def market():
 def scan(s,d):
     ensure()
     if s not in SYMBOLS or d not in FRAMES:return jsonify(error='Unsupported symbol or duration'),400
-    first=analyze_basic(s,d,time.time())
     with lock:
         before=prices.get(s,{}).get('source_time',0)
+        first=analyze_basic(s,d,time.time())
+    end=time.monotonic()+2.5
     time.sleep(1)
-    second=analyze_basic(s,d,time.time())
-    with lock:
-        after=prices.get(s,{}).get('source_time',0)
+    while True:
+        with lock:
+            after=prices.get(s,{}).get('source_time',0)
+            if after>before or time.monotonic()>=end or first['direction']=='WAIT':
+                second=analyze_basic(s,d,time.time())
+                break
+        time.sleep(.15)
     voting_observe(s,d,second)
     confirmed=second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
-        second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason='Double scan not confirmed: '+second['reason'])
+        why='No new source tick' if after<=before else 'Double scan not confirmed'
+        second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason=why+': '+second['reason'])
     if confirmed and request.args.get('auto_demo')=='1':
         a=open_auto_demo(s,d,first,second)
         second['auto_demo_opened']=bool(a)
@@ -623,6 +655,7 @@ def scan(s,d):
             with lock:
                 ready=entry_ready(s,d,'AUTO',prices.get(s),time.time())
             if not ready: second.update(direction='WAIT',confirmed=False,reason='Entry blocked: candles or fresh price missing')
+            else: second['demo_note']='No additional demo: duplicate candle or entry changed'
     return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
@@ -678,3 +711,4 @@ def short_api():
     ensure(); now=time.time()
     with lock:return jsonify({s:{str(f):{'count':len(closed(s,f,now)),'candles':[dict(zip(('open','high','low','close'),b)) for b in closed(s,f,now)]} for f in TFS} for s in SYMBOLS})
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','10000')))
+
