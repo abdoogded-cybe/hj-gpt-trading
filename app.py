@@ -653,20 +653,7 @@ def detect_patterns(b):
     matches=[]; neutral=[]
     def add(name,direction,condition):
         if condition:matches.append((name,direction))
-    add('BULLISH_ENGULFING','BUY',bottom and a[3]<a[0] and bull and o<=a[3] and p>=a[0] and body>=ab)
-    add('BEARISH_ENGULFING','SELL',top and a[3]>a[0] and bear and o>=a[3] and p<=a[0] and body>=ab)
-    add('HAMMER','BUY',bottom and lower>=2*max(body,span*.05) and upper<=span*.2)
-    add('SHOOTING_STAR','SELL',top and upper>=2*max(body,span*.05) and lower<=span*.2)
-    add('INVERTED_HAMMER','BUY',bottom and bull and upper>=2*max(body,span*.05) and lower<=span*.2)
     add('HANGING_MAN','SELL',top and bear and lower>=2*max(body,span*.05) and upper<=span*.2)
-    add('MORNING_STAR','BUY',bottom and q[3]<q[0] and qb>=typical and ab<=qb*.35 and bull and p>(q[0]+q[3])/2)
-    add('EVENING_STAR','SELL',top and q[3]>q[0] and qb>=typical and ab<=qb*.35 and bear and p<(q[0]+q[3])/2)
-    add('BULLISH_HARAMI','BUY',bottom and a[3]<a[0] and bull and ab>=typical and body<=ab*.5 and a[3]<=o<p<=a[0])
-    add('BEARISH_HARAMI','SELL',top and a[3]>a[0] and bear and ab>=typical and body<=ab*.5 and a[0]<=p<o<=a[3])
-    add('PIERCING','BUY',bottom and a[3]<a[0] and bull and o<=a[3] and (a[0]+a[3])/2<p<a[0])
-    add('DARK_CLOUD','SELL',top and a[3]>a[0] and bear and o>=a[3] and a[0]<p<(a[0]+a[3])/2)
-    add('THREE_WHITE_SOLDIERS','BUY',trend>0 and all(x[3]>x[0] and metrics(x)[0]>=typical*.7 for x in (q,a,z)) and q[3]<a[3]<p)
-    add('THREE_BLACK_CROWS','SELL',trend<0 and all(x[3]<x[0] and metrics(x)[0]>=typical*.7 for x in (q,a,z)) and q[3]>a[3]>p)
     add('BULLISH_MARUBOZU','BUY',trend>0 and bull and body>=typical and body>=span*.9)
     add('BEARISH_MARUBOZU','SELL',trend<0 and bear and body>=typical and body>=span*.9)
     if body<=span*.1:neutral.append('DOJI')
@@ -675,9 +662,8 @@ def detect_patterns(b):
     if body<=span*.3 and lower>=body*2 and upper>=body*2:neutral.append('HIGH_WAVE')
     return matches,neutral
 
-# Fixed, prospective demo rules; weak historical candidates remain in shadow.
-PATTERN_SHADOW_ONLY={'INVERTED_HAMMER','PIERCING','BULLISH_ENGULFING'}
-PATTERN_CONTINUATION={'THREE_WHITE_SOLDIERS','THREE_BLACK_CROWS','BULLISH_MARUBOZU','BEARISH_MARUBOZU'}
+# Fixed prospective demo rules: only the three selected directional patterns remain.
+PATTERN_CONTINUATION={'BULLISH_MARUBOZU','BEARISH_MARUBOZU'}
 
 def pattern_candidate(b):
     matches,neutral=detect_patterns(b)
@@ -738,8 +724,6 @@ def pattern_analysis(s,d,now):
     if abs(tick['price']-b[-1][3])>.5*scale or (tick['price']-b[-1][3])*(1 if previous['direction']=='BUY' else -1)<-.25*scale:
         r['reason']='Entry price drift'; return r
     r['context_candidate']=previous
-    if any(k in PATTERN_SHADOW_ONLY for k in previous['patterns']):
-        r['reason']='Historical weak model: shadow only'; return r
     r['direction']=previous['direction']
     return r
 
