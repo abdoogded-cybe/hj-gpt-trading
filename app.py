@@ -50,6 +50,8 @@ auto_stats={k:0 for k in stats}
 pattern_stats={k:0 for k in stats}
 pattern_breakdown={}
 voting_samples={}
+strategy_trials={}
+strategy_demo_stats={}
 voting_pending={}
 used_candles=set()
 pattern_signals={}
@@ -57,14 +59,14 @@ STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'voting_samples':voting_samples,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
 try:
     with open(STORE) as f: saved=json.load(f)
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
-    voting_samples.update(saved.get('voting_samples',{})); voting_pending.update(saved.get('voting_pending',{}))
+    voting_samples.update(saved.get('voting_samples',{})); strategy_trials.update(saved.get('strategy_trials',{})); strategy_demo_stats.update(saved.get('strategy_demo_stats',{})); voting_pending.update(saved.get('voting_pending',{}))
 except (OSError,ValueError,TypeError): pass
 
 # Historical attribution cannot distinguish solo from combined signals.
@@ -82,6 +84,9 @@ def settle():
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
             a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
+            if a['kind']=='AUTO':
+                phase=a.get('analysis',{}).get('test_phase','LEGACY_DEMO')
+                row=strategy_demo_stats.setdefault(phase,{k:0 for k in stats}); row[result]+=1
             if a['kind']=='PATTERN':
                 names=sorted(set(a.get('analysis',{}).get('patterns') or [a.get('analysis',{}).get('pattern','UNKNOWN')]))
                 group='SOLO' if len(names)==1 else 'COMBO'
@@ -93,9 +98,15 @@ def settle():
             if now<a['deadline']: continue
             tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+2),None)
             if tick is None and now<a['deadline']+10: continue
-            if tick and tick['price']!=a['entry']:
-                actual=1 if tick['price']>a['entry'] else -1
-                for name,signal in a['signals'].items():
+            actual=None if tick is None else 0 if tick['price']==a['entry'] else 1 if tick['price']>a['entry'] else -1
+            for name,signal in a['signals'].items():
+                if name.startswith('PA1|'):
+                    outcome=None if actual is None else 0 if actual==0 else 1 if signal==actual else -1
+                    record_trial(strategy_trials.setdefault(name,empty_trial()),outcome)
+                    regime=a.get('regime')
+                    if regime:
+                        record_trial(strategy_trials.setdefault(name+'|'+regime,empty_trial()),outcome)
+                elif actual in (-1,1):
                     series=voting_samples.setdefault(name,[])
                     series.append(int(signal==actual))
                     del series[:-120]
@@ -372,7 +383,7 @@ def analyze(s,d,now):
     reason=('Experimental '+ '+'.join(chosen)+' | not win probability') if direction!='WAIT' else ('Conflicting strategies' if len(directions)>1 else ('No strategy confirmed | '+', '.join(sorted(set(filters))) if filters else 'No strategy confirmed'))
     return dict(result,direction=direction,buy=buy,sell=sell,score=round(100*max(buy,sell)/n),votes=v,features=fs,elite_candidate=elite,strategies=strategies,selected_strategies=chosen if direction!='WAIT' else [],strategy='MULTI_DEMO',reason=reason)
 
-def analyze_basic(s,d,now):
+def analyze_indicators(s,d,now):
     # Middle only: regime-adaptive four-tool demo, closed candles.
     frames=MIDDLE_FRAMES[d]
     with lock:
@@ -466,13 +477,122 @@ def analyze_basic(s,d,now):
     r.update(source_time=tick['source_time'],direction=label,regime=regime,tools=tools,buy=buy,sell=sell,score=25*max(buy,sell),votes={short:{k:q[k][0] for k in names},long:{k:z[k][0] for k in names}},features={f:t[0] for f,t in data.items()},shadow_signals=signals,research=research,selected_strategies=[regime] if direction else [],reason=regime+' | '+reason)
     return r
 
+# Fixed experimental models. Calibration and validation are chronological and
+# immutable. No use of future candles, broker orders or claimed win probabilities.
+PA_MODELS=('Pullback','Rejection','Breakout','Continuation')
+PA_CAL=40
+PA_VAL=60
+
+def empty_trial():
+    return dict(cal_n=0,cal_w=0,val_n=0,val_w=0,monitor_n=0,monitor_w=0,ties=0,invalid=0)
+
+def trial_key(s,d,name):
+    return f'PA1|{s}|{d}|{name}'
+
+def lower_bound(w,n):
+    if not n:return 0
+    z=1.96; p=w/n
+    return (p+z*z/(2*n)-z*math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n)
+
+def is_validated(a):
+    return (a['cal_n']>=PA_CAL and a['val_n']>=PA_VAL and
+            lower_bound(a['cal_w'],a['cal_n'])>.5 and
+            lower_bound(a['val_w'],a['val_n'])>.5 and
+            (a['monitor_n']<40 or a['monitor_w']/a['monitor_n']>.5))
+
+def record_trial(a,outcome):
+    if outcome is None:a['invalid']+=1;return
+    if outcome==0:a['ties']+=1;return
+    # Calibration evidence is frozen before prospective validation starts.
+    phase='cal' if a['cal_n']<PA_CAL else 'val' if a['val_n']<PA_VAL else 'monitor'
+    a[phase+'_n']+=1; a[phase+'_w']+=int(outcome==1)
+
+def price_action_models(short,long):
+    # OHLC tuples in source time; last row is a completed candle.
+    def atr(b):
+        return sum(max(q[1]-q[2],abs(q[1]-p[3]),abs(q[2]-p[3]))
+                   for p,q in zip(b[-15:-1],b[-14:]))/14
+    scale=atr(short); context_scale=atr(long)
+    signals={k:0 for k in PA_MODELS}
+    if min(scale,context_scale)<=0:return 'FLAT',signals,scale
+    o,h,l,c=short[-1]; span=h-l
+    if span<=0:return 'FLAT',signals,scale
+    prev=short[-2]; prior=short[-13:-1]
+    lo=min(x[2] for x in prior); hi=max(x[1] for x in prior); width=hi-lo
+    drift=(long[-1][3]-long[-9][3])/context_scale
+    context=1 if drift>=1.5 else -1 if drift<=-1.5 else 0
+    regime='UPTREND' if context==1 else 'DOWNTREND' if context==-1 else 'RANGE'
+    body=(c-o)/span
+    lower=(min(o,c)-l)/span; upper=(h-max(o,c))/span
+    local=(short[-4][3]-short[-9][3])/scale
+    # Predefined hypotheses, not live trade recommendations.
+    if context==1 and local>0 and prev[3]<prev[0] and body>=.4 and c>prev[3]:
+        signals['Pullback']=1
+    elif context==-1 and local<0 and prev[3]>prev[0] and body<=-.4 and c<prev[3]:
+        signals['Pullback']=-1
+    if context==0 and width>=2*scale:
+        if l<=lo+.15*width and c>lo+.1*width and lower>=.35 and c>o:signals['Rejection']=1
+        elif h>=hi-.15*width and c<hi-.1*width and upper>=.35 and c<o:signals['Rejection']=-1
+    if span<=2.5*scale:
+        if c>hi and body>=.55 and context>=0:signals['Breakout']=1
+        elif c<lo and body<=-.55 and context<=0:signals['Breakout']=-1
+    move=(c-short[-4][3])/scale
+    if context==1 and .45<=body and prev[3]>prev[0] and c>prev[3] and 0<move<=2.5:
+        signals['Continuation']=1
+    elif context==-1 and body<=-.45 and prev[3]<prev[0] and c<prev[3] and -2.5<=move<0:
+        signals['Continuation']=-1
+    return regime,signals,scale
+
+def analyze_basic(s,d,now):
+    # Middle only. The older indicator ensemble runs in shadow as a frozen
+    # benchmark; the four independent models are assessed without forcing agreement.
+    frames=MIDDLE_FRAMES[d]
+    with lock:
+        bs=[closed(s,f,now) for f in frames]; tick=prices.get(s); live=state=='CONNECTED'
+        trial_rows={name:dict(strategy_trials.get(trial_key(s,d,name),empty_trial())) for name in (*PA_MODELS,'Indicator baseline')}
+    r=dict(duration=d,frames=frames,counts=[len(b) for b in bs],required_candles=35,direction='WAIT',elite_candidate=False,mode='DEMO',strategy='PRICE_ACTION_RESEARCH',selected_strategies=[],buy=0,sell=0,score=0,votes={},features={},tools=[],research=[],regime='LOADING',test_phase='RESEARCH')
+    if not live or not fresh_tick(tick,now):return dict(r,reason='Waiting for fresh source price')
+    if min(map(len,bs))<35:return dict(r,reason='Waiting for 35 consecutive closed candles per frame')
+    regime,signals,scale=price_action_models(*bs)
+    # Reject a stale entry for the experimental models, but still score other
+    # eligible independent hypotheses from the exact entry snapshot.
+    last=bs[0][-1]; delta=tick['price']-last[3]
+    for name,v in list(signals.items()):
+        if scale<=0 or abs(delta)>.5*scale or v*delta<-.25*scale:signals[name]=0
+    baseline=analyze_indicators(s,d,now)
+    benchmark=(1 if baseline['direction']=='BUY' else -1 if baseline['direction']=='SELL' else 0) if baseline.get('source_time')==tick['source_time'] else 0
+    research=[dict(name=k,**v,validated=is_validated(v)) for k,v in trial_rows.items()]
+    active_signals={k:v for k,v in signals.items() if v}
+    validated={k:v for k,v in active_signals.items() if is_validated(trial_rows[k])}
+    # Exploration is strictly simulated. Validated means historical lower
+    # bound above a directional 50% reference in both frozen splits, not profit.
+    chosen=validated or active_signals
+    dirs=set(chosen.values())
+    direction=next(iter(dirs)) if len(dirs)==1 else 0
+    phase='VALIDATED_DEMO' if validated and direction else 'EXPLORATION_DEMO' if direction else 'RESEARCH'
+    reason='No eligible price-action setup' if not chosen else 'Conflicting model signals' if not direction else phase.replace('_',' ')+' | '+', '.join(chosen)
+    tools=[]
+    for name,v in signals.items():
+        a=trial_rows[name]
+        tools.append(dict(name=name,value='BUY' if v==1 else 'SELL' if v==-1 else 'WAIT',
+                          context_value=regime,vote=v,samples=a['cal_n']+a['val_n']+a['monitor_n'],wins=a['cal_w']+a['val_w']+a['monitor_w']))
+    shadow={trial_key(s,d,k):v for k,v in signals.items() if v}
+    if benchmark:shadow[trial_key(s,d,'Indicator baseline')]=benchmark
+    buy=list(signals.values()).count(1); sell=list(signals.values()).count(-1)
+    r.update(source_time=tick['source_time'],regime=regime,tools=tools,research=research,
+             direction='BUY' if direction==1 else 'SELL' if direction==-1 else 'WAIT',
+             buy=buy,sell=sell,score=25*max(buy,sell),votes={str(frames[0]):signals},
+             shadow_signals=shadow,reason=reason,test_phase=phase,
+             selected_strategies=list(chosen) if direction else [])
+    return r
+
 def voting_observe(s,d,r):
     now=time.time()
     with lock:
         tick=prices.get(s)
         if not r.get('shadow_signals') or not entry_ready(s,d,'AUTO',tick,now): return
         if r.get('source_time')!=tick['source_time']: return
-        if any(a['asset']==s and a.get('duration')==d and a['deadline']>now for a in voting_pending.values()): return
+        if any(a['asset']==s and a.get('duration')==d for a in voting_pending.values()): return
         key=f'{s}|{d}|{int(tick["source_time"]//d)*d}'
         marker='VOTING_SHADOW|'+key
         if marker in used_candles or key in voting_pending: return
@@ -480,7 +600,7 @@ def voting_observe(s,d,r):
         cutoff=now-86400
         used_candles.intersection_update(k for k in list(used_candles) if int(k.rsplit('|',1)[1])>=cutoff)
         used_candles.add(marker)
-        voting_pending[key]=dict(asset=s,duration=d,deadline=tick['source_time']+d,entry=tick['price'],signals=r['shadow_signals'])
+        voting_pending[key]=dict(asset=s,duration=d,regime=r.get('regime'),deadline=tick['source_time']+d,entry=tick['price'],signals=r['shadow_signals'])
         persist()
 
 def candle_key(s,d,kind,now):
@@ -579,7 +699,9 @@ def open_auto_demo(s,d,first,second):
         if not entry_ready(s,d,'AUTO',tick,now): return
         current=analyze_basic(s,d,now)
         if first['direction']!=second['direction'] or second['direction'] not in ('BUY','SELL') or current['direction']!=second['direction']: return
-        second=dict(second,counts=current['counts'],entry_check=current)
+        if not (set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[])) & set(current.get('selected_strategies',[]))): return
+        if first.get('test_phase')!=second.get('test_phase') or current.get('test_phase')!=second.get('test_phase'): return
+        second=dict(current,first_scan=first['direction'],second_scan=second['direction'],confirmed=True,entry_check=current)
         if not reserve_demo(s,d,'AUTO',tick['source_time']): return
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=second['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind='AUTO',result='PENDING',analysis=second,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
@@ -643,7 +765,9 @@ def scan(s,d):
                 break
         time.sleep(.15)
     voting_observe(s,d,second)
-    confirmed=second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
+    confirmed=(second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
+               and first.get('test_phase')==second.get('test_phase')
+               and bool(set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[]))))
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
         why='No new source tick' if after<=before else 'Double scan not confirmed'
@@ -682,12 +806,13 @@ def tracker():
     with lock:
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=list(active.values()),history=list(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
         pattern_breakdown.clear()
+        strategy_demo_stats.clear()
         for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
@@ -695,6 +820,7 @@ def clear():
 def reset():
     with lock:
         pattern_breakdown.clear()
+        strategy_demo_stats.clear()
         for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
         persist()
     return jsonify(ok=True)
