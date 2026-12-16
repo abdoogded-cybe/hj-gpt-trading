@@ -404,13 +404,13 @@ def analyze(s,d,now):
     x=fs[str(frames[0])]
     v={'EMA':1 if x['ema_gap']>0 else -1 if x['ema_gap']<0 else 0,'MACD':1 if x['macd_hist']>0 else -1 if x['macd_hist']<0 else 0,'RSI':1 if 52<x['rsi']<72 else -1 if 28<x['rsi']<48 else 0}
     buy=list(v.values()).count(1); sell=list(v.values()).count(-1)
-    first='BUY' if buy>=2 else 'SELL' if sell>=2 else 'WAIT'
+    first='BUY' if buy==3 else 'SELL' if sell==3 else 'WAIT'
     result.update(votes=v,features=fs,buy=buy,sell=sell,score=round(100*max(buy,sell)/3),scanner1=first)
-    if first=='WAIT':return dict(result,reason='No two-of-three agreement')
+    if first=='WAIT':return dict(result,reason='No unanimous three-of-three agreement')
     ok,reason=elite_second_scanner(bs[0],bs[1],tick,first)
     result.update(scanner2=first if ok else 'WAIT',scanner2_reason=reason)
     if not ok:return dict(result,reason='Scanner 2: '+reason)
-    return dict(result,direction=first,elite_candidate=True,selected_strategies=['ELITE_3_SCAN'],strategies={'ELITE_3_SCAN':first},reason='2/3 indicator agreement + independent scanner; demo only')
+    return dict(result,direction=first,elite_candidate=True,selected_strategies=['ELITE_3_SCAN'],strategies={'ELITE_3_SCAN':first},reason='3/3 indicator agreement + independent scanner; demo only')
 
 def analyze_indicators(s,d,now):
     # Middle only: regime-adaptive four-tool demo, closed candles.
