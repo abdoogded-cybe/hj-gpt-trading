@@ -96,7 +96,7 @@ def settle():
                 group='SOLO' if len(names)==1 else 'COMBO'
                 version=a.get('analysis',{}).get('pattern_engine')
                 if version=='CONTEXT': pattern_context_stats[result]+=1
-                key=f'{group}: {"CONTEXT · " if version=="CONTEXT" else ""}{" + ".join(names)}|{a["asset"]}|{a["duration"]}'
+                key=f'{group}: {"CONTEXT · " if version=="CONTEXT" else "SCANNER_15S · " if version==PATTERN_ENGINE else ""}{" + ".join(names)}|{a["asset"]}|{a["duration"]}'
                 row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
         changed=False
@@ -650,128 +650,77 @@ def reserve_demo(s,d,kind,now):
     used_candles.add(key)
     return True
 
-# Experimental definitions adapted for continuous OTC bars (no gap requirement).
-# Names reference TA-Lib's public pattern catalog; not a reproduction of its algorithms.
-def detect_patterns(b):
-    def metrics(x):
-        o,h,l,p=x; span=h-l
-        return abs(p-o),span,min(o,p)-l,h-max(o,p)
-    a,z=b[-2:]; q=b[-3]; o,h,l,p=z
-    body,span,lower,upper=metrics(z)
-    if span<=0:return [],[]
-    typical=sum(metrics(x)[0] for x in b[-13:-3])/10
-    if typical<=0:return [],[]
-    atr=features(b)['atr_pct']*p
-    if atr<=0:return [],[]
-    prior=b[-21:-3]; lo=min(x[2] for x in prior); hi=max(x[1] for x in prior)
-    trend=b[-4][3]-b[-9][3]
-    bottom=min(x[2] for x in b[-3:])<=lo+.5*atr and trend<0
-    top=max(x[1] for x in b[-3:])>=hi-.5*atr and trend>0
-    bull=p>o; bear=p<o; ab,ar,al,au=metrics(a); qb,qr,ql,qu=metrics(q)
-    matches=[]; neutral=[]
-    def add(name,direction,condition):
-        if condition:matches.append((name,direction))
-    add('HANGING_MAN','SELL',top and bear and lower>=2*max(body,span*.05) and upper<=span*.2)
-    add('BULLISH_MARUBOZU','BUY',trend>0 and bull and body>=typical and body>=span*.9)
-    add('BEARISH_MARUBOZU','SELL',trend<0 and bear and body>=typical and body>=span*.9)
-    if body<=span*.1:neutral.append('DOJI')
-    if body<=span*.3 and lower>=span*.25 and upper>=span*.25:neutral.append('SPINNING_TOP')
-    if body<=span*.1 and lower>=span*.4 and upper>=span*.4:neutral.append('LONG_LEGGED_DOJI')
-    if body<=span*.3 and lower>=body*2 and upper>=body*2:neutral.append('HIGH_WAVE')
-    return matches,neutral
+# Pattern AI: frozen, simulation-only 15-second prospective experiment.
+PATTERN_FRAME=15
+PATTERN_TARGET=100
+PATTERN_ENGINE='SCANNER_15S'
 
-# Fixed prospective demo rules: only the three selected directional patterns remain.
-PATTERN_CONTINUATION={'BULLISH_MARUBOZU','BEARISH_MARUBOZU'}
-
-def pattern_candidate(b):
-    matches,neutral=detect_patterns(b)
-    if len({v for _,v in matches})!=1 or neutral:return None,neutral,matches
-    return dict(direction=matches[0][1],patterns=[k for k,_ in matches],pattern=matches[0][0]),neutral,matches
-
-def pattern_context(b,candidate):
-    # b[-2] is the pattern candle, b[-1] is the subsequently CLOSED confirmation.
-    o,h,l,c=b[-2]; co,ch,cl,cc=b[-1]
-    prior=b[-23:-4]
-    scale=sum(max(q[1]-q[2],abs(q[1]-p[3]),abs(q[2]-p[3])) for p,q in zip(b[-18:-4],b[-17:-3]))/14
-    if scale<=0:return False,'FLAT','No measurable range',0
-    early=prior[:9]; recent=prior[9:]
-    eh,el=max(x[1] for x in early),min(x[2] for x in early)
-    rh,rl=max(x[1] for x in recent),min(x[2] for x in recent)
-    trend=1 if rh>eh+.2*scale and rl>el+.2*scale else -1 if rh<eh-.2*scale and rl<el-.2*scale else 0
-    regime='UPTREND' if trend==1 else 'DOWNTREND' if trend==-1 else 'RANGE'
-    hi,lo=max(eh,rh),min(el,rl)
-    direction=1 if candidate['direction']=='BUY' else -1
-    continuation=all(k in PATTERN_CONTINUATION for k in candidate['patterns'])
-    # Confirmation must close in direction beyond the body; excessive range is excluded.
-    span=ch-cl
-    if span<.25*scale or span>2.5*scale or (h-l)>3*scale or (hi-lo)<2*scale:
-        return False,regime,'Volatility filter',scale
-    if direction*(cc-co)<.15*scale or direction*(cc-c)<.1*scale:
-        return False,regime,'Confirmation candle rejected',scale
-    if direction==1 and cc<max(o,c) or direction==-1 and cc>min(o,c):
-        return False,regime,'Confirmation did not clear pattern body',scale
-    if continuation:
-        if trend!=direction:return False,regime,'Structure does not support continuation',scale
-        if direction==1 and h>hi and cc<hi or direction==-1 and l<lo and cc>lo:
-            return False,regime,'Failed breakout',scale
-        if direction==1 and cc>hi+1.5*scale or direction==-1 and cc<lo-1.5*scale:
-            return False,regime,'Overextended continuation',scale
-    else:
-        # A reversal must reject a pre-existing level; a level sweep must reclaim it.
-        near=min(x[2] for x in b[-4:-1])<=lo+.65*scale if direction==1 else max(x[1] for x in b[-4:-1])>=hi-.65*scale
-        reclaim=cc>=lo+.1*scale if direction==1 else cc<=hi-.1*scale
-        if not (near and reclaim):return False,regime,'No confirmed support/resistance rejection',scale
-        if trend==-direction and (cc-c)*direction<.35*scale:
-            return False,regime,'Weak countertrend confirmation',scale
-    return True,regime,'Closed confirmation + structure + level/volatility',scale
+def pattern_scan_stats():
+    totals={k:0 for k in stats}
+    for key,row in pattern_breakdown.items():
+        if key.startswith('SOLO: SCANNER_15S · '):
+            for k in totals: totals[k]+=row.get(k,0)
+    n=totals['CORRECT']+totals['INCORRECT']
+    return dict(totals,accuracy=round(100*totals['CORRECT']/n,1) if n else None,
+                completed=sum(totals.values()),target=PATTERN_TARGET)
 
 def pattern_analysis(s,d,now):
     with lock:
-        now=time.time()  # capture wall time under the same lock as prices/candles
+        now=time.time()
         b=closed(s,d,now); tick=prices.get(s); live=state=='CONNECTED'
-    r={'direction':'WAIT','duration':d,'pattern':'NONE','patterns':[],'neutral':[],'count':len(b),'pattern_engine':'CONTEXT','regime':'LOADING','reason':'Waiting for 35 consecutive closed candles and fresh prices'}
+    r=dict(direction='WAIT',duration=d,pattern='NONE',patterns=[],neutral=[],count=len(b),
+           pattern_engine=PATTERN_ENGINE,regime='LOADING',last_candle='UNKNOWN',quality='NONE',
+           score=0,reason='Waiting for 35 consecutive closed candles and fresh prices',
+           pattern_candle=int(now//d)*d-d)
+    if d!=PATTERN_FRAME:return r
     if not live or not fresh_tick(tick,now):return dict(r,reason='Waiting for fresh source price')
     if len(b)<35:return dict(r,reason='Waiting for 35 consecutive closed candles')
-    raw,neutral,matches=pattern_candidate(b)
-    previous,_,_=pattern_candidate(b[:-1])
-    r.update(neutral=neutral,baseline=raw,pattern_candle=int(now//d)*d-2*d,reason='Waiting for closed confirmation candle')
-    if not previous:
-        if raw:r.update(pattern=raw['pattern'],patterns=raw['patterns'])
-        return r
-    eligible,regime,reason,scale=pattern_context(b,previous)
-    r.update(pattern=previous['pattern'],patterns=previous['patterns'],regime=regime,reason=reason)
-    if not eligible:return r
-    if abs(tick['price']-b[-1][3])>.5*scale or (tick['price']-b[-1][3])*(1 if previous['direction']=='BUY' else -1)<-.25*scale:
-        r['reason']='Entry price drift'; return r
-    r['context_candidate']=previous
-    r['direction']=previous['direction']
-    return r
+    o,h,l,c=b[-1]; po,ph,pl,pc=b[-2]
+    span=h-l; body=abs(c-o)
+    scale=sum(x[1]-x[2] for x in b[-15:-1])/14
+    prior=[x[3] for x in b[:-1]]
+    fast,slow=ema(prior,8),ema(prior,21)
+    trend=1 if fast-slow>.15*scale and prior[-1]>prior[-5] else -1 if slow-fast>.15*scale and prior[-1]<prior[-5] else 0
+    r.update(regime='UPTREND' if trend==1 else 'DOWNTREND' if trend==-1 else 'RANGE',
+             last_candle='NEUTRAL' if span<=0 or body<=.1*span else 'BULLISH' if c>o else 'BEARISH',
+             reason='No qualifying candle pattern')
+    if scale<=0 or span<=0:return r
+    if body<=.1*span:
+        return dict(r,pattern='DOJI',neutral=['DOJI'],quality='LOW',reason='Doji: indecision; no demo entry')
+    sign=1 if c>o else -1
+    lower=min(o,c)-l; upper=h-max(o,c)
+    engulf=(sign*(pc-po)<0 and min(o,c)<=min(po,pc) and max(o,c)>=max(po,pc)
+            and body>=1.15*abs(pc-po) and body>=.55*span)
+    pin=(lower>=.60*span and upper<=.20*span and sign==1 or
+         upper>=.60*span and lower<=.20*span and sign==-1) and body<=.35*span
+    if not (engulf or pin):return r
+    name='ENGULFING' if engulf else 'PIN_BAR'
+    r.update(pattern=name,patterns=[name],quality='LOW')
+    if trend!=sign:return dict(r,reason='Pattern, candle and trend do not agree')
+    if not .5*scale<=span<=2.5*scale:return dict(r,reason='Candle range outside demo filter')
+    if abs(tick['price']-c)>.5*scale or sign*(tick['price']-c)<-.25*scale:
+        return dict(r,reason='Entry price drift')
+    # A rule-strength score, not a calibrated probability of winning.
+    score=min(100,round((62 if engulf else 55)+min(18,abs(fast-slow)/scale*10)+
+                       min(12,(body if engulf else max(lower,upper))/span*15)))
+    r.update(score=score,quality='HIGH' if score>=80 else 'MEDIUM' if score>=65 else 'LOW')
+    if score<65:return dict(r,reason='Pattern quality below demo threshold')
+    if now%d>6:return dict(r,reason='Entry window expired')
+    return dict(r,direction='BUY' if sign==1 else 'SELL',reason='Closed candle, pattern and trend agree')
 
-def pattern_observe(s,d,r):
-    # Same entry/expiry methodology as the pattern demo; independent frozen baseline and context research.
+def scan_pattern():
+    # A separate 15s scan across the five pairs. One active demo globally.
     with lock:
         now=time.time()
-        tick=prices.get(s)
-        if not entry_ready(s,d,'PATTERN',tick,now):return
-        snapshot=pattern_analysis(s,d,now)
-        changed=False
-        for model,candidate in [('BASELINE',snapshot.get('baseline')),('CONTEXT',snapshot.get('context_candidate'))]:
-            if not candidate:continue
-            key=f'{model}|{s}|{d}|{int(tick["source_time"]//d)*d}'
-            marker='PATTERN_SHADOW|'+key
-            if marker in used_candles or key in pattern_pending:continue
-            if len(pattern_pending)>=200:continue
-            if any(k.startswith(f'{model}|{s}|{d}|') for k in pattern_pending):continue
-            cutoff=now-86400
-            used_candles.intersection_update(k for k in list(used_candles) if int(k.rsplit('|',1)[1])>=cutoff)
-            names=' + '.join(sorted(set(candidate['patterns'])))
-            prefix=f'{model}|{s}|{d}|{names}'
-            regime=snapshot.get('regime','UNKNOWN')
-            keys=[prefix]
-            if model=='CONTEXT':keys.append(prefix+'|'+regime)
-            pattern_pending[key]=dict(asset=s,duration=d,deadline=tick['source_time']+d,entry=tick['price'],signal=1 if candidate['direction']=='BUY' else -1,keys=keys)
-            used_candles.add(marker); changed=True
-        if changed:persist()
+        rows=[dict(pattern_analysis(s,PATTERN_FRAME,now),asset=s) for s in SYMBOLS]
+        pattern_signals.clear()
+        candidates=[r for r in rows if r['direction'] in ('BUY','SELL')]
+        best=max(candidates,key=lambda r:r['score'],default=None)
+        for r in rows:
+            r['selected']=r is best
+            pattern_signals[f"{r['asset']}|{PATTERN_FRAME}"]=r
+        if not best:return
+        open_system_demo(best['asset'],PATTERN_FRAME,best,'PATTERN')
 
 def entry_ready(s,d,kind,tick,now):
     # Called under lock, use source clock and never bypass closed-bar readiness.
@@ -787,10 +736,16 @@ def open_system_demo(s,d,r,kind):
         # Recheck the same strategy on the current candle snapshot.
         current=pattern_analysis(s,d,now) if kind=='PATTERN' else analyze(s,d,now)
         if current['direction']!=r['direction'] or (kind=='ELITE' and not current['elite_candidate']): return None
-        if kind=='PATTERN' and (current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns')):return None
+        if kind=='PATTERN':
+            if d!=PATTERN_FRAME or current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns'):return None
+            if any(a['kind']=='PATTERN' for a in active.values()):return None
+            if pattern_scan_stats()['completed']>=PATTERN_TARGET:return None
+            marker=f'PATTERN_SCAN|{d}|{int(tick["source_time"]//d)*d}'
+            if marker in used_candles:return None
         r=current
         if kind=='ELITE' and any(a['kind']=='ELITE' for a in active.values()):return None
         if not reserve_demo(s,d,kind,tick['source_time']):return None
+        if kind=='PATTERN':used_candles.add(marker)
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
         return a
@@ -818,14 +773,12 @@ def monitor():
     while True:
         try:
             settle()
+            try: scan_pattern()
+            except Exception as e: print('pattern scan:',type(e).__name__,flush=True)
             for s in SYMBOLS:
                 for d in (15,60):
                     try: voting_observe(s,d,analyze_basic(s,d,time.time()))
                     except Exception as e: print('middle research:',type(e).__name__,flush=True)
-                    pr=pattern_analysis(s,d,time.time())
-                    with lock: pattern_signals[f'{s}|{d}']=dict(pr,asset=s)
-                    pattern_observe(s,d,pr)
-                    open_system_demo(s,d,pr,'PATTERN')
                 if s!=ELITE_SYMBOL:continue
                 scanned=[analyze(s,d,time.time()) for d in FRAMES]
                 with lock: elite_scans.update({r['duration']:dict(r,asset=s) for r in scanned})
@@ -929,7 +882,7 @@ def tracker():
         rows=lambda items:[brief(a) for a in items] if compact else list(items)
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
@@ -966,6 +919,7 @@ def short_api():
         now=time.time()
         return jsonify({s:{str(f):{'count':len(closed(s,f,now)),'candles':[dict(zip(('open','high','low','close'),b)) for b in closed(s,f,now)]} for f in TFS} for s in SYMBOLS})
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','10000')))
+
 
 
 
