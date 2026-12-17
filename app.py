@@ -55,6 +55,7 @@ strategy_demo_stats={}
 voting_pending={}
 used_candles=set()
 pattern_signals={}
+pattern_scan_meta={}
 pattern_context_stats={k:0 for k in stats}
 pattern_trials={}
 pattern_pending={}
@@ -66,8 +67,21 @@ def persist():
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
+def load_demo_store():
+    # A deployment checkpoint is used only if the existing store is absent.
+    try:
+        with open(STORE) as f:return json.load(f)
+    except FileNotFoundError:
+        raw=os.environ.get('HJ_DEMO_CHECKPOINT','')
+        if not raw:return {}
+        import base64,zlib
+        saved=json.loads(zlib.decompress(base64.b64decode(raw)))
+        if not isinstance(saved,dict):raise ValueError('Invalid demo checkpoint')
+        return saved
+
+saved={}
 try:
-    with open(STORE) as f: saved=json.load(f)
+    saved=load_demo_store()
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
     pattern_context_stats.update(saved.get('pattern_context_stats',{})); pattern_trials.update(saved.get('pattern_trials',{})); pattern_pending.update(saved.get('pattern_pending',{}))
     voting_samples.update(saved.get('voting_samples',{})); strategy_trials.update(saved.get('strategy_trials',{})); strategy_demo_stats.update(saved.get('strategy_demo_stats',{})); voting_pending.update(saved.get('voting_pending',{}))
@@ -76,11 +90,14 @@ except (OSError,ValueError,TypeError): pass
 # Historical attribution cannot distinguish solo from combined signals.
 # Preserve existing totals under an explicit legacy label.
 pattern_breakdown={ (k if k.startswith(('SOLO: ','COMBO: ','LEGACY: ')) else 'LEGACY: '+k):v for k,v in pattern_breakdown.items() }
+if not os.path.exists(STORE) and os.environ.get('HJ_DEMO_CHECKPOINT') and saved:
+    persist()
 
-def settle():
+def settle(pattern_only=False):
     with lock:
         now=time.time()
         for ident,a in list(active.items()):
+            if pattern_only and a['kind']!='PATTERN':continue
             if now<a['deadline']: continue
             window=2 if a['kind'] in ('AUTO','MANUAL') else 5
             tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+window),None)
@@ -99,6 +116,7 @@ def settle():
                 key=f'{group}: {"CONTEXT · " if version=="CONTEXT" else "SCANNER_15S · " if version==PATTERN_ENGINE else ""}{" + ".join(names)}|{a["asset"]}|{a["duration"]}'
                 row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
+        if pattern_only:return
         changed=False
         for key,a in list(voting_pending.items()):
             if now<a['deadline']: continue
@@ -708,8 +726,8 @@ def pattern_analysis(s,d,now):
     if now%d>6:return dict(r,reason='Entry window expired')
     return dict(r,direction='BUY' if sign==1 else 'SELL',reason='Closed candle, pattern and trend agree')
 
-def scan_pattern():
-    # A separate 15s scan across the five pairs. One active demo globally.
+def scan_pattern(source='AUTO'):
+    # Both manual and automatic requests share the same lock, dedup and limits.
     with lock:
         now=time.time()
         rows=[dict(pattern_analysis(s,PATTERN_FRAME,now),asset=s) for s in SYMBOLS]
@@ -719,8 +737,35 @@ def scan_pattern():
         for r in rows:
             r['selected']=r is best
             pattern_signals[f"{r['asset']}|{PATTERN_FRAME}"]=r
-        if not best:return
-        open_system_demo(best['asset'],PATTERN_FRAME,best,'PATTERN')
+        trade=None
+        if pattern_scan_stats()['completed']>=PATTERN_TARGET:
+            note='100-demo experiment complete'
+        elif any(a['kind']=='PATTERN' for a in active.values()):
+            note='Existing Pattern demo active'
+        elif not best:
+            note='WAIT: no eligible setup across five pairs'
+        else:
+            trade=open_system_demo(best['asset'],PATTERN_FRAME,best,'PATTERN')
+            note='Demo opened' if trade else 'Entry blocked: duplicate candle, freshness or signal changed'
+        result=dict(source=source,at=time.time(),note=note,
+                    selected=best['asset'] if best else None,trade_id=trade['id'] if trade else None)
+        pattern_scan_meta.update(result)
+        return dict(result,rows=rows)
+
+def pattern_monitor():
+    # Pattern cadence no longer depends on the middle/Elite research loop.
+    while True:
+        try:
+            settle(pattern_only=True)
+            scan_pattern()
+        except Exception as e: print('pattern scan:',type(e).__name__,flush=True)
+        time.sleep(1)
+
+@app.route('/api/pattern/scan',methods=['POST'])
+def manual_pattern_scan():
+    ensure()
+    settle(pattern_only=True)
+    return jsonify(mode='DEMO',**scan_pattern('MANUAL'))
 
 def entry_ready(s,d,kind,tick,now):
     # Called under lock, use source clock and never bypass closed-bar readiness.
@@ -773,8 +818,6 @@ def monitor():
     while True:
         try:
             settle()
-            try: scan_pattern()
-            except Exception as e: print('pattern scan:',type(e).__name__,flush=True)
             for s in SYMBOLS:
                 for d in (15,60):
                     try: voting_observe(s,d,analyze_basic(s,d,time.time()))
@@ -800,7 +843,7 @@ def ensure():
         if started:return
         started=True
         if not KEY: state='AUTH_ERROR'; return
-        for f in (stream,historical,monitor): threading.Thread(target=f,daemon=True).start()
+        for f in (stream,historical,monitor,pattern_monitor): threading.Thread(target=f,daemon=True).start()
 
 @app.route('/')
 def home():
@@ -882,7 +925,7 @@ def tracker():
         rows=lambda items:[brief(a) for a in items] if compact else list(items)
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_scan_meta=dict(pattern_scan_meta),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
@@ -919,6 +962,7 @@ def short_api():
         now=time.time()
         return jsonify({s:{str(f):{'count':len(closed(s,f,now)),'candles':[dict(zip(('open','high','low','close'),b)) for b in closed(s,f,now)]} for f in TFS} for s in SYMBOLS})
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','10000')))
+
 
 
 

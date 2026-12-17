@@ -75,6 +75,40 @@ class PatternTests(unittest.TestCase):
             self.assertEqual(data['pattern_scan_stats']['target'],100)
             self.assertEqual(len(data['pattern_signals']),5)
             self.assertEqual(sum(r['selected'] for r in data['pattern_signals']),1)
+    def test_manual_scan_shared_dedup(self):
+        with patch.object(a,'started',True),patch.object(a.time,'time',return_value=self.now),self.setup_scan(self.bars()):
+            client=a.app.test_client()
+            r=client.post('/api/pattern/scan')
+            self.assertEqual(r.status_code,200)
+            result=r.get_json()
+            self.assertEqual(result['mode'],'DEMO')
+            self.assertEqual(result['source'],'MANUAL')
+            self.assertEqual(len(result['rows']),5)
+            self.assertTrue(result['trade_id'])
+            self.assertIsNone(a.scan_pattern()['trade_id'])
+            self.assertEqual(len(a.active),1)
+            self.assertIsNone(client.post('/api/pattern/scan').get_json()['trade_id'])
+    def test_pattern_only_settlement(self):
+        with patch.object(a.time,'time',return_value=self.now),self.setup_scan(self.bars()):
+            a.scan_pattern()
+        t=next(iter(a.active.values()))
+        other=dict(t,id='elite-test',kind='ELITE');a.active[other['id']]=other
+        a.ticks[t['asset']].append(dict(time=t['deadline'],price=t['entry']+.1))
+        with patch.object(a.time,'time',return_value=t['deadline']+1):
+            a.settle(pattern_only=True)
+        self.assertIn('elite-test',a.active)
+        self.assertEqual(a.pattern_scan_stats()['CORRECT'],1)
+        self.assertEqual(a.elite_stats['CORRECT'],0)
+    def test_checkpoint_only_when_store_missing(self):
+        import base64,zlib,json
+        alt=os.path.join(tmp.name,'restore-test.json')
+        data={'history':[{'id':'checkpoint'}],'stats':{'CORRECT':7}}
+        raw=base64.b64encode(zlib.compress(json.dumps(data).encode())).decode()
+        with patch.object(a,'STORE',alt),patch.dict(os.environ,{'HJ_DEMO_CHECKPOINT':raw}):
+            self.assertEqual(a.load_demo_store(),data)
+            with open(alt,'w') as f:json.dump({'history':[]},f)
+            self.assertEqual(a.load_demo_store(),{'history':[]})
+        os.remove(alt)
     def test_sell_tie_invalid(self):
         for result,delta in [('CORRECT',-.1),('INCORRECT',.1),('TIE',0),('INVALID',None)]:
             self.now+=30
@@ -85,3 +119,4 @@ class PatternTests(unittest.TestCase):
             self.assertEqual(a.history[0]['result'],result)
         self.assertEqual(a.pattern_scan_stats()['completed'],4)
 if __name__=='__main__':unittest.main()
+
