@@ -47,6 +47,7 @@ history_pause_until=0
 active={}
 elite_stats={k:0 for k in stats}
 elite_pattern_stats={k:0 for k in stats}
+elite_independent_stats={k:0 for k in stats}
 elite_pending=None
 elite_scan_meta={}
 auto_stats={k:0 for k in stats}
@@ -66,7 +67,7 @@ STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'elite_pattern_stats':elite_pattern_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'pattern_context_stats':pattern_context_stats,'pattern_trials':pattern_trials,'pattern_pending':pattern_pending,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'elite_pattern_stats':elite_pattern_stats,'elite_independent_stats':elite_independent_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'pattern_context_stats':pattern_context_stats,'pattern_trials':pattern_trials,'pattern_pending':pattern_pending,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
@@ -87,6 +88,7 @@ try:
     saved=load_demo_store()
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
     elite_pattern_stats.update(saved.get('elite_pattern_stats',{}))
+    elite_independent_stats.update(saved.get('elite_independent_stats',{}))
     pattern_context_stats.update(saved.get('pattern_context_stats',{})); pattern_trials.update(saved.get('pattern_trials',{})); pattern_pending.update(saved.get('pattern_pending',{}))
     voting_samples.update(saved.get('voting_samples',{})); strategy_trials.update(saved.get('strategy_trials',{})); strategy_demo_stats.update(saved.get('strategy_demo_stats',{})); voting_pending.update(saved.get('voting_pending',{}))
 except (OSError,ValueError,TypeError): pass
@@ -112,6 +114,8 @@ def settle(pattern_only=False,elite_only=False):
             a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
             if a['kind']=='ELITE' and a.get('analysis',{}).get('elite_engine')=='PATTERN_DELAY_2S':
                 elite_pattern_stats[result]+=1
+            if a['kind']=='ELITE' and a.get('analysis',{}).get('elite_engine')==ELITE_ENGINE:
+                elite_independent_stats[result]+=1
             if a['kind']=='AUTO':
                 phase=a.get('analysis',{}).get('test_phase','LEGACY_DEMO')
                 row=strategy_demo_stats.setdefault(phase,{k:0 for k in stats}); row[result]+=1
@@ -680,7 +684,9 @@ PATTERN_FRAME=15
 PATTERN_TARGET=100
 PATTERN_ENGINE='SCANNER_15S'
 ELITE_DELAY=2.0
-ELITE_TARGET=PATTERN_TARGET
+ELITE_FRAME=15
+ELITE_TARGET=100
+ELITE_ENGINE='ELITE_INDEPENDENT_2S'
 
 def pattern_scan_stats():
     totals={k:0 for k in stats}
@@ -761,21 +767,69 @@ def scan_pattern(source='AUTO'):
         pattern_scan_meta.update(result)
         return dict(result,rows=rows)
 
+def elite_analysis(s,d,now):
+    # Elite owns its calculations and parameters; it never reads Pattern signals or decisions.
+    if s!=ELITE_SYMBOL or d!=ELITE_FRAME:
+        return dict(direction='WAIT',duration=d,reason='Elite monitors AUD/USD only',patterns=[],count=0,score=0)
+    with lock:
+        now=time.time()
+        b=closed(s,d,now); tick=prices.get(s); live=state=='CONNECTED'
+    r=dict(direction='WAIT',duration=d,pattern='NONE',patterns=[],neutral=[],count=len(b),
+           elite_engine=ELITE_ENGINE,regime='LOADING',last_candle='UNKNOWN',quality='NONE',
+           score=0,reason='Waiting for 35 consecutive closed candles and fresh prices',
+           pattern_candle=int(now//d)*d-d)
+    if d!=ELITE_FRAME:return r
+    if not live or not fresh_tick(tick,now):return dict(r,reason='Waiting for fresh source price')
+    if len(b)<35:return dict(r,reason='Waiting for 35 consecutive closed candles')
+    o,h,l,c=b[-1]; po,ph,pl,pc=b[-2]
+    span=h-l; body=abs(c-o)
+    scale=sum(x[1]-x[2] for x in b[-15:-1])/14
+    prior=[x[3] for x in b[:-1]]
+    fast,slow=ema(prior,8),ema(prior,21)
+    trend=1 if fast-slow>.15*scale and prior[-1]>prior[-5] else -1 if slow-fast>.15*scale and prior[-1]<prior[-5] else 0
+    r.update(regime='UPTREND' if trend==1 else 'DOWNTREND' if trend==-1 else 'RANGE',
+             last_candle='NEUTRAL' if span<=0 or body<=.1*span else 'BULLISH' if c>o else 'BEARISH',
+             reason='No qualifying candle pattern')
+    if scale<=0 or span<=0:return r
+    if body<=.1*span:
+        return dict(r,pattern='DOJI',neutral=['DOJI'],quality='LOW',reason='Doji: indecision; no demo entry')
+    sign=1 if c>o else -1
+    lower=min(o,c)-l; upper=h-max(o,c)
+    engulf=(sign*(pc-po)<0 and min(o,c)<=min(po,pc) and max(o,c)>=max(po,pc)
+            and body>=1.15*abs(pc-po) and body>=.55*span)
+    pin=(lower>=.60*span and upper<=.20*span and sign==1 or
+         upper>=.60*span and lower<=.20*span and sign==-1) and body<=.35*span
+    if not (engulf or pin):return r
+    name='ENGULFING' if engulf else 'PIN_BAR'
+    r.update(pattern=name,patterns=[name],quality='LOW')
+    if trend!=sign:return dict(r,reason='Pattern, candle and trend do not agree')
+    if not .5*scale<=span<=2.5*scale:return dict(r,reason='Candle range outside demo filter')
+    if abs(tick['price']-c)>.5*scale or sign*(tick['price']-c)<-.25*scale:
+        return dict(r,reason='Entry price drift')
+    # A rule-strength score, not a calibrated probability of winning.
+    score=min(100,round((62 if engulf else 55)+min(18,abs(fast-slow)/scale*10)+
+                       min(12,(body if engulf else max(lower,upper))/span*15)))
+    r.update(score=score,quality='HIGH' if score>=80 else 'MEDIUM' if score>=65 else 'LOW')
+    if score<65:return dict(r,reason='Elite quality below demo threshold')
+    if now%d>6:return dict(r,reason='Entry window expired')
+    return dict(r,direction='BUY' if sign==1 else 'SELL',reason='Closed candle, pattern and trend agree')
+
 def elite_scan_stats():
-    n=elite_pattern_stats['CORRECT']+elite_pattern_stats['INCORRECT']
-    return dict(elite_pattern_stats,accuracy=round(100*elite_pattern_stats['CORRECT']/n,1) if n else None,
-                completed=sum(elite_pattern_stats.values()),target=ELITE_TARGET)
+    n=elite_independent_stats['CORRECT']+elite_independent_stats['INCORRECT']
+    return dict(elite_independent_stats,accuracy=round(100*elite_independent_stats['CORRECT']/n,1) if n else None,
+                completed=sum(elite_independent_stats.values()),target=ELITE_TARGET)
 
 def elite_signature(r):
     return (r['asset'],r['direction'],r['pattern_candle'],tuple(r['patterns']))
 
 def scan_elite(source='AUTO'):
-    # Independent demo scanner: same rules as Pattern; delay never blocks other scanners.
+    # Independent single-pair demo scanner; no Pattern decisions or scan state are read.
     global elite_pending
     with lock:
         now=time.time(); clock=time.monotonic()
-        rows=[dict(pattern_analysis(s,PATTERN_FRAME,now),asset=s) for s in SYMBOLS]
-        best=max((r for r in rows if r['direction'] in ('BUY','SELL')),key=lambda r:r['score'],default=None)
+        row=dict(elite_analysis(ELITE_SYMBOL,ELITE_FRAME,now),asset=ELITE_SYMBOL)
+        rows=[row]
+        best=row if row['direction'] in ('BUY','SELL') else None
         elite_scans.clear()
         for r in rows:
             r['selected']=r is best
@@ -786,8 +840,8 @@ def scan_elite(source='AUTO'):
         elif any(a['kind']=='ELITE' for a in active.values()):
             elite_pending=None; note='Existing Elite demo active'
         elif not best:
-            elite_pending=None; note='WAIT: no eligible setup across five pairs'
-        elif f'ELITE_SCAN|{PATTERN_FRAME}|{best["pattern_candle"]+PATTERN_FRAME}' in used_candles:
+            elite_pending=None; note='WAIT: no eligible AUD/USD setup'
+        elif f'ELITE_SCAN|{ELITE_FRAME}|{best["pattern_candle"]+ELITE_FRAME}' in used_candles:
             elite_pending=None; note='WAIT: candle already traded'
         else:
             signature=elite_signature(best)
@@ -800,7 +854,7 @@ def scan_elite(source='AUTO'):
             elif tick['received_at']<elite_pending['confirmed_at']+ELITE_DELAY or tick['source_time']<elite_pending['source_time']+ELITE_DELAY:
                 note='Waiting for new post-delay price'
             else:
-                trade=open_system_demo(best['asset'],PATTERN_FRAME,best,'ELITE',confirmation=elite_pending)
+                trade=open_system_demo(best['asset'],ELITE_FRAME,best,'ELITE',confirmation=elite_pending)
                 note='Demo opened' if trade else 'Entry blocked: duplicate, freshness or signal changed'
                 elite_pending=None
                 if trade:
@@ -852,17 +906,18 @@ def open_system_demo(s,d,r,kind,confirmation=None):
         tick=prices.get(s)
         if not entry_ready(s,d,kind,tick,now) or r['direction'] not in ('BUY','SELL'):return None
         # Recheck the same strategy on the current candle snapshot.
-        current=pattern_analysis(s,d,now) if kind in ('PATTERN','ELITE') else analyze(s,d,now)
+        if kind=='ELITE' and (s!=ELITE_SYMBOL or d!=ELITE_FRAME):return None
+        current=elite_analysis(s,d,now) if kind=='ELITE' else pattern_analysis(s,d,now) if kind=='PATTERN' else analyze(s,d,now)
         if current['direction']!=r['direction']: return None
         if kind in ('PATTERN','ELITE'):
-            if d!=PATTERN_FRAME or current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns'):return None
+            if d!=(ELITE_FRAME if kind=='ELITE' else PATTERN_FRAME) or current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns'):return None
             if any(a['kind']==kind for a in active.values()):return None
             if kind=='PATTERN' and pattern_scan_stats()['completed']>=PATTERN_TARGET:return None
             if kind=='ELITE':
                 if elite_scan_stats()['completed']>=ELITE_TARGET or not confirmation:return None
                 if confirmation['signature']!=elite_signature(dict(current,asset=s)):return None
                 if time.monotonic()-confirmation['clock']<ELITE_DELAY or tick['received_at']<confirmation['confirmed_at']+ELITE_DELAY or tick['source_time']<confirmation['source_time']+ELITE_DELAY:return None
-                current=dict(current,elite_engine='PATTERN_DELAY_2S',confirmed_at=confirmation['confirmed_at'],confirmation_source_time=confirmation['source_time'],delay_seconds=round(now-confirmation['confirmed_at'],3))
+                current=dict(current,elite_engine=ELITE_ENGINE,confirmed_at=confirmation['confirmed_at'],confirmation_source_time=confirmation['source_time'],delay_seconds=round(now-confirmation['confirmed_at'],3))
             marker=f'{kind}_SCAN|{d}|{int(tick["source_time"]//d)*d}'
             if marker in used_candles:return None
         r=current
@@ -991,13 +1046,13 @@ def tracker():
         rows=lambda items:[brief(a) for a in items] if compact else list(items)
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',elite_symbol='ALL_5_OTC',elite_scans=list(elite_scans.values()),elite_scan_meta=dict(elite_scan_meta),elite_scan_stats=elite_scan_stats(),pattern_signals=list(pattern_signals.values()),pattern_scan_meta=dict(pattern_scan_meta),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration=PATTERN_FRAME)
+        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),elite_scan_meta=dict(elite_scan_meta),elite_scan_stats=elite_scan_stats(),elite_previous_scan_stats=dict(elite_pattern_stats),pattern_signals=list(pattern_signals.values()),pattern_scan_meta=dict(pattern_scan_meta),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration=ELITE_FRAME)
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
         pattern_breakdown.clear()
-        for k in elite_pattern_stats:elite_pattern_stats[k]=0
+        for k in elite_pattern_stats:elite_pattern_stats[k]=0; elite_independent_stats[k]=0
         for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
@@ -1007,7 +1062,7 @@ def clear():
 def reset():
     with lock:
         pattern_breakdown.clear()
-        for k in elite_pattern_stats:elite_pattern_stats[k]=0
+        for k in elite_pattern_stats:elite_pattern_stats[k]=0; elite_independent_stats[k]=0
         for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
