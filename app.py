@@ -46,6 +46,9 @@ HISTORY_STORE=os.getenv('HJ_CANDLE_STORE','candle_cache.json')
 history_pause_until=0
 active={}
 elite_stats={k:0 for k in stats}
+elite_pattern_stats={k:0 for k in stats}
+elite_pending=None
+elite_scan_meta={}
 auto_stats={k:0 for k in stats}
 pattern_stats={k:0 for k in stats}
 pattern_breakdown={}
@@ -63,7 +66,7 @@ STORE=os.getenv('HJ_DEMO_STORE','demo_history.json')
 def persist():
     try:
         with open(STORE+'.tmp','w') as f:
-            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'pattern_context_stats':pattern_context_stats,'pattern_trials':pattern_trials,'pattern_pending':pattern_pending,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
+            json.dump({'history':list(history),'active':active,'stats':stats,'elite_stats':elite_stats,'elite_pattern_stats':elite_pattern_stats,'auto_stats':auto_stats,'pattern_stats':pattern_stats,'pattern_breakdown':pattern_breakdown,'pattern_context_stats':pattern_context_stats,'pattern_trials':pattern_trials,'pattern_pending':pattern_pending,'voting_samples':voting_samples,'strategy_trials':strategy_trials,'strategy_demo_stats':strategy_demo_stats,'voting_pending':voting_pending,'used_candles':sorted(used_candles)},f)
             f.flush(); os.fsync(f.fileno())
         os.replace(STORE+'.tmp',STORE)
     except OSError as e: print('history storage:',str(e),flush=True)
@@ -83,6 +86,7 @@ saved={}
 try:
     saved=load_demo_store()
     history.extend(saved.get('history',[])); active.update(saved.get('active',{})); stats.update(saved.get('stats',{})); elite_stats.update(saved.get('elite_stats',{})); auto_stats.update(saved.get('auto_stats',{})); pattern_stats.update(saved.get('pattern_stats',{})); pattern_breakdown.update(saved.get('pattern_breakdown',{})); used_candles.update(saved.get('used_candles',[]))
+    elite_pattern_stats.update(saved.get('elite_pattern_stats',{}))
     pattern_context_stats.update(saved.get('pattern_context_stats',{})); pattern_trials.update(saved.get('pattern_trials',{})); pattern_pending.update(saved.get('pattern_pending',{}))
     voting_samples.update(saved.get('voting_samples',{})); strategy_trials.update(saved.get('strategy_trials',{})); strategy_demo_stats.update(saved.get('strategy_demo_stats',{})); voting_pending.update(saved.get('voting_pending',{}))
 except (OSError,ValueError,TypeError): pass
@@ -93,11 +97,12 @@ pattern_breakdown={ (k if k.startswith(('SOLO: ','COMBO: ','LEGACY: ')) else 'LE
 if not os.path.exists(STORE) and os.environ.get('HJ_DEMO_CHECKPOINT') and saved:
     persist()
 
-def settle(pattern_only=False):
+def settle(pattern_only=False,elite_only=False):
     with lock:
         now=time.time()
         for ident,a in list(active.items()):
             if pattern_only and a['kind']!='PATTERN':continue
+            if elite_only and a['kind']!='ELITE':continue
             if now<a['deadline']: continue
             window=2 if a['kind'] in ('AUTO','MANUAL') else 5
             tick=next((x for x in ticks[a['asset']] if a['deadline']<=x['time']<=a['deadline']+window),None)
@@ -105,6 +110,8 @@ def settle(pattern_only=False):
             p=tick['price'] if tick else None
             result='INVALID' if p is None else 'TIE' if p==a['entry'] else 'CORRECT' if (p>a['entry'])==(a['direction']=='BUY') else 'INCORRECT'
             a.update(result=result,exit=p,closed_at=tick['time'] if tick else now); history.appendleft(a); (elite_stats if a['kind']=='ELITE' else auto_stats if a['kind']=='AUTO' else pattern_stats if a['kind']=='PATTERN' else stats)[result]+=1; del active[ident]
+            if a['kind']=='ELITE' and a.get('analysis',{}).get('elite_engine')=='PATTERN_DELAY_2S':
+                elite_pattern_stats[result]+=1
             if a['kind']=='AUTO':
                 phase=a.get('analysis',{}).get('test_phase','LEGACY_DEMO')
                 row=strategy_demo_stats.setdefault(phase,{k:0 for k in stats}); row[result]+=1
@@ -116,7 +123,7 @@ def settle(pattern_only=False):
                 key=f'{group}: {"CONTEXT · " if version=="CONTEXT" else "SCANNER_15S · " if version==PATTERN_ENGINE else ""}{" + ".join(names)}|{a["asset"]}|{a["duration"]}'
                 row=pattern_breakdown.setdefault(key,{k:0 for k in stats}); row[result]+=1
             persist()
-        if pattern_only:return
+        if pattern_only or elite_only:return
         changed=False
         for key,a in list(voting_pending.items()):
             if now<a['deadline']: continue
@@ -672,6 +679,8 @@ def reserve_demo(s,d,kind,now):
 PATTERN_FRAME=15
 PATTERN_TARGET=100
 PATTERN_ENGINE='SCANNER_15S'
+ELITE_DELAY=2.0
+ELITE_TARGET=PATTERN_TARGET
 
 def pattern_scan_stats():
     totals={k:0 for k in stats}
@@ -752,6 +761,70 @@ def scan_pattern(source='AUTO'):
         pattern_scan_meta.update(result)
         return dict(result,rows=rows)
 
+def elite_scan_stats():
+    n=elite_pattern_stats['CORRECT']+elite_pattern_stats['INCORRECT']
+    return dict(elite_pattern_stats,accuracy=round(100*elite_pattern_stats['CORRECT']/n,1) if n else None,
+                completed=sum(elite_pattern_stats.values()),target=ELITE_TARGET)
+
+def elite_signature(r):
+    return (r['asset'],r['direction'],r['pattern_candle'],tuple(r['patterns']))
+
+def scan_elite(source='AUTO'):
+    # Independent demo scanner: same rules as Pattern; delay never blocks other scanners.
+    global elite_pending
+    with lock:
+        now=time.time(); clock=time.monotonic()
+        rows=[dict(pattern_analysis(s,PATTERN_FRAME,now),asset=s) for s in SYMBOLS]
+        best=max((r for r in rows if r['direction'] in ('BUY','SELL')),key=lambda r:r['score'],default=None)
+        elite_scans.clear()
+        for r in rows:
+            r['selected']=r is best
+            elite_scans[r['asset']]=r
+        trade=None
+        if elite_scan_stats()['completed']>=ELITE_TARGET:
+            elite_pending=None; note='100-demo experiment complete'
+        elif any(a['kind']=='ELITE' for a in active.values()):
+            elite_pending=None; note='Existing Elite demo active'
+        elif not best:
+            elite_pending=None; note='WAIT: no eligible setup across five pairs'
+        elif f'ELITE_SCAN|{PATTERN_FRAME}|{best["pattern_candle"]+PATTERN_FRAME}' in used_candles:
+            elite_pending=None; note='WAIT: candle already traded'
+        else:
+            signature=elite_signature(best)
+            tick=prices[best['asset']]
+            if not elite_pending or elite_pending['signature']!=signature:
+                elite_pending=dict(signature=signature,clock=clock,confirmed_at=now,source_time=tick['source_time'])
+            elapsed=clock-elite_pending['clock']
+            if elapsed<ELITE_DELAY:
+                note='Confirmed · waiting 2 seconds'
+            elif tick['received_at']<elite_pending['confirmed_at']+ELITE_DELAY or tick['source_time']<elite_pending['source_time']+ELITE_DELAY:
+                note='Waiting for new post-delay price'
+            else:
+                trade=open_system_demo(best['asset'],PATTERN_FRAME,best,'ELITE',confirmation=elite_pending)
+                note='Demo opened' if trade else 'Entry blocked: duplicate, freshness or signal changed'
+                elite_pending=None
+                if trade:
+                    alerts.appendleft(dict(trade['analysis'],id=trade['id'],asset=trade['asset'],created=trade['created'],deadline=trade['deadline'],kind='ELITE'))
+        result=dict(source=source,at=time.time(),note=note,selected=best['asset'] if best else None,
+                    remaining=max(0,ELITE_DELAY-(clock-elite_pending['clock'])) if elite_pending else 0,
+                    trade_id=trade['id'] if trade else None)
+        elite_scan_meta.update(result)
+        return dict(result,rows=rows)
+
+def elite_monitor():
+    while True:
+        try:
+            settle(elite_only=True)
+            scan_elite()
+        except Exception as e: print('elite scan:',type(e).__name__,flush=True)
+        time.sleep(.25)
+
+@app.route('/api/elite/scan',methods=['POST'])
+def manual_elite_scan():
+    ensure()
+    settle(elite_only=True)
+    return jsonify(mode='DEMO',**scan_elite('MANUAL'))
+
 def pattern_monitor():
     # Pattern cadence no longer depends on the middle/Elite research loop.
     while True:
@@ -770,27 +843,32 @@ def manual_pattern_scan():
 def entry_ready(s,d,kind,tick,now):
     # Called under lock, use source clock and never bypass closed-bar readiness.
     if state!='CONNECTED' or not fresh_tick(tick,now): return False
-    frames=(d,) if kind=='PATTERN' else MIDDLE_FRAMES[d] if kind in ('AUTO','MANUAL') else FRAMES[d]
+    frames=(d,) if kind in ('PATTERN','ELITE') else MIDDLE_FRAMES[d] if kind in ('AUTO','MANUAL') else FRAMES[d]
     return all(int(tick['source_time']//f)==int(now//f) and len(closed(s,f,tick['source_time']))>=35 for f in frames)
 
-def open_system_demo(s,d,r,kind):
+def open_system_demo(s,d,r,kind,confirmation=None):
     with lock:
         now=time.time()
         tick=prices.get(s)
         if not entry_ready(s,d,kind,tick,now) or r['direction'] not in ('BUY','SELL'):return None
         # Recheck the same strategy on the current candle snapshot.
-        current=pattern_analysis(s,d,now) if kind=='PATTERN' else analyze(s,d,now)
-        if current['direction']!=r['direction'] or (kind=='ELITE' and not current['elite_candidate']): return None
-        if kind=='PATTERN':
+        current=pattern_analysis(s,d,now) if kind in ('PATTERN','ELITE') else analyze(s,d,now)
+        if current['direction']!=r['direction']: return None
+        if kind in ('PATTERN','ELITE'):
             if d!=PATTERN_FRAME or current.get('pattern_candle')!=r.get('pattern_candle') or current.get('patterns')!=r.get('patterns'):return None
-            if any(a['kind']=='PATTERN' for a in active.values()):return None
-            if pattern_scan_stats()['completed']>=PATTERN_TARGET:return None
-            marker=f'PATTERN_SCAN|{d}|{int(tick["source_time"]//d)*d}'
+            if any(a['kind']==kind for a in active.values()):return None
+            if kind=='PATTERN' and pattern_scan_stats()['completed']>=PATTERN_TARGET:return None
+            if kind=='ELITE':
+                if elite_scan_stats()['completed']>=ELITE_TARGET or not confirmation:return None
+                if confirmation['signature']!=elite_signature(dict(current,asset=s)):return None
+                if time.monotonic()-confirmation['clock']<ELITE_DELAY or tick['received_at']<confirmation['confirmed_at']+ELITE_DELAY or tick['source_time']<confirmation['source_time']+ELITE_DELAY:return None
+                current=dict(current,elite_engine='PATTERN_DELAY_2S',confirmed_at=confirmation['confirmed_at'],confirmation_source_time=confirmation['source_time'],delay_seconds=round(now-confirmation['confirmed_at'],3))
+            marker=f'{kind}_SCAN|{d}|{int(tick["source_time"]//d)*d}'
             if marker in used_candles:return None
         r=current
         if kind=='ELITE' and any(a['kind']=='ELITE' for a in active.values()):return None
         if not reserve_demo(s,d,kind,tick['source_time']):return None
-        if kind=='PATTERN':used_candles.add(marker)
+        if kind in ('PATTERN','ELITE'):used_candles.add(marker)
         a=dict(id=uuid.uuid4().hex,asset=s,duration=d,direction=r['direction'],created=tick['source_time'],deadline=tick['source_time']+d,entry=tick['price'],kind=kind,result='PENDING',analysis=r,entry_received_at=tick['received_at'],entry_source_time=tick['source_time'])
         active[a['id']]=a; persist()
         return a
@@ -822,18 +900,6 @@ def monitor():
                 for d in (15,60):
                     try: voting_observe(s,d,analyze_basic(s,d,time.time()))
                     except Exception as e: print('middle research:',type(e).__name__,flush=True)
-                if s!=ELITE_SYMBOL:continue
-                scanned=[analyze(s,d,time.time()) for d in FRAMES]
-                with lock: elite_scans.update({r['duration']:dict(r,asset=s) for r in scanned})
-                candidates=[r for r in scanned if r['elite_candidate']]
-                if not candidates or len({r['direction'] for r in candidates})!=1: continue
-                r=max(candidates,key=lambda x:(len(x['frames']),x['duration']))
-                with lock:
-                    k=(s,r['direction']); tick=prices.get(s); now=time.time()
-                    if not fresh_tick(tick,now) or now-last.get(k,0)<max(60,r['duration']): continue
-                    trade=open_system_demo(s,r['duration'],r,'ELITE')
-                    if trade:
-                        last[k]=now; a=dict(trade['analysis'],id=uuid.uuid4().hex,asset=s,created=trade['created'],deadline=trade['deadline'],kind='ELITE'); alerts.appendleft(a)
         except Exception as e: print('monitor:',type(e).__name__,flush=True)
         time.sleep(5)
 
@@ -843,7 +909,7 @@ def ensure():
         if started:return
         started=True
         if not KEY: state='AUTH_ERROR'; return
-        for f in (stream,historical,monitor,pattern_monitor): threading.Thread(target=f,daemon=True).start()
+        for f in (stream,historical,monitor,pattern_monitor,elite_monitor): threading.Thread(target=f,daemon=True).start()
 
 @app.route('/')
 def home():
@@ -902,7 +968,7 @@ def demo(s,d):
         if state!='CONNECTED' or not fresh_tick(tick,now,5): return jsonify(error='No fresh market price'),409
         alert_id=request.args.get('elite_id')
         source=next((x for x in alerts if x['id']==alert_id and x['asset']==s and x['duration']==d and x['deadline']>now),None) if alert_id else None
-        if alert_id and not source: return jsonify(error='Elite alert expired'),409
+        if alert_id: return jsonify(error='Elite demos use the automatic two-second confirmation scanner'),409
         if not entry_ready(s,d,'ELITE' if source else 'MANUAL',tick,now): return jsonify(error='Waiting for 35 consecutive closed candles per frame'),409
         snapshot=analyze(s,d,now) if source else analyze_basic(s,d,now)
         if source and (s!=ELITE_SYMBOL or direction!=source['direction'] or not snapshot['elite_candidate'] or snapshot['direction']!=direction): return jsonify(error='Elite scanners no longer confirm this direction'),409
@@ -925,12 +991,13 @@ def tracker():
         rows=lambda items:[brief(a) for a in items] if compact else list(items)
         n=stats['CORRECT']+stats['INCORRECT']; accuracy=round(100*stats['CORRECT']/n,1) if n else None
         en=elite_stats['CORRECT']+elite_stats['INCORRECT']; ea=round(100*elite_stats['CORRECT']/en,1) if en else None
-        return jsonify(mode='DEMO',elite_symbol=ELITE_SYMBOL,elite_scans=list(elite_scans.values()),pattern_signals=list(pattern_signals.values()),pattern_scan_meta=dict(pattern_scan_meta),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration='AUTO')
+        return jsonify(mode='DEMO',elite_symbol='ALL_5_OTC',elite_scans=list(elite_scans.values()),elite_scan_meta=dict(elite_scan_meta),elite_scan_stats=elite_scan_stats(),pattern_signals=list(pattern_signals.values()),pattern_scan_meta=dict(pattern_scan_meta),pattern_breakdown=pattern_breakdown,pattern_scan_stats=pattern_scan_stats(),pattern_context_stats=dict(pattern_context_stats,accuracy=round(100*pattern_context_stats['CORRECT']/(pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT']),1) if pattern_context_stats['CORRECT']+pattern_context_stats['INCORRECT'] else None),pattern_trials=pattern_trials,strategy_trials=strategy_trials,strategy_demo_stats=strategy_demo_stats,voting_research={k:{'n':len(v),'wins':sum(v),'recent_n':min(30,len(v)),'recent_wins':sum(v[-30:])} for k,v in voting_samples.items()},pattern_stats=dict(pattern_stats,accuracy=round(100*pattern_stats['CORRECT']/(pattern_stats['CORRECT']+pattern_stats['INCORRECT']),1) if pattern_stats['CORRECT']+pattern_stats['INCORRECT'] else None),alerts=[a for a in alerts if a['deadline']>now],active=rows(active.values()),history=rows(history),server_time=now,stats={'MANUAL':dict(stats,accuracy=accuracy),'ELITE':dict(elite_stats,accuracy=ea),'AUTO':dict(auto_stats,accuracy=round(100*auto_stats['CORRECT']/(auto_stats['CORRECT']+auto_stats['INCORRECT']),1) if auto_stats['CORRECT']+auto_stats['INCORRECT'] else None)},elite_duration=PATTERN_FRAME)
 @app.route('/api/v7/clear',methods=['POST'])
 def clear():
     with lock:
         history.clear()
         pattern_breakdown.clear()
+        for k in elite_pattern_stats:elite_pattern_stats[k]=0
         for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats: stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
@@ -940,6 +1007,7 @@ def clear():
 def reset():
     with lock:
         pattern_breakdown.clear()
+        for k in elite_pattern_stats:elite_pattern_stats[k]=0
         for k in pattern_context_stats:pattern_context_stats[k]=0
         strategy_demo_stats.clear()
         for k in stats:stats[k]=0; elite_stats[k]=0; auto_stats[k]=0; pattern_stats[k]=0
