@@ -93,7 +93,7 @@ $('exportResearch').onclick=async()=>{try{const d=await api('/api/v6/tracker');c
 $('patternManualScan').addEventListener('click',async()=>{const btn=$('patternManualScan');if(btn.disabled)return;btn.disabled=true;text('patternManualResult','Scanning 5 OTC pairs…');try{const r=await api('/api/pattern/scan','POST');text('patternManualResult','Manual: '+r.note+(r.selected?' · '+r.selected:'')+' · '+new Date(r.at*1000).toLocaleTimeString());await poll()}catch(e){text('patternManualResult','Scan failed: '+e.message)}finally{btn.disabled=false}});
 reset();poll();price();refreshReady();setInterval(refreshReady,5000);setInterval(()=>{if($('autoDemo').checked&&!document.hidden&&!busy)$('scan').click()},5000);
 $('eliteManualScan').addEventListener('click',async()=>{const btn=$('eliteManualScan');if(btn.disabled)return;btn.disabled=true;try{const r=await api('/api/elite/scan','POST');text('eliteManualResult',r.note);await poll()}catch(e){text('eliteManualResult',e.message)}finally{btn.disabled=false}});
-</script></body></html>
+</script><script src="/visitor-analytics.js" defer></script></body></html>
 
 
 
