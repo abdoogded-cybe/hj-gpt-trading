@@ -3,6 +3,8 @@ from collections import deque
 import requests
 from flask import Flask, jsonify, send_from_directory, request
 app=Flask(__name__)
+from visitor_admin import install_visitor_admin
+install_visitor_admin(app)
 KEY=os.environ.get('OTCHARTS_API_KEY','').strip()
 HEADERS={'Authorization':'Bearer '+KEY}
 SYMBOLS=['EURUSD_otc','GBPUSD_otc','USDJPY_otc','AUDUSD_otc','USDCAD_otc']
