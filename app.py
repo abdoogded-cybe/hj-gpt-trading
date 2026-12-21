@@ -1000,18 +1000,8 @@ def scan(s,d):
     if not confirmed:
         why='No new source tick' if after<=before else 'Double scan not confirmed'
         second.update(direction='WAIT',elite_candidate=False,selected_strategies=[],reason=why+': '+second['reason'])
-    if confirmed and request.args.get('auto_demo')=='1':
-        common=set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[]))
-        if second.get('test_phase')!='VALIDATED_DEMO' and len(common)<2:
-            second.update(auto_demo_opened=False,demo_note='Research only: automatic demo requires two agreeing unvalidated models')
-            return jsonify(second)
-        a=open_auto_demo(s,d,first,second)
-        second['auto_demo_opened']=bool(a)
-        if not a:
-            with lock:
-                ready=entry_ready(s,d,'AUTO',prices.get(s),time.time())
-            if not ready: second.update(direction='WAIT',confirmed=False,reason='Entry blocked: candles or fresh price missing')
-            else: second['demo_note']='No additional demo: duplicate candle or entry changed'
+    if request.args.get('auto_demo')=='1':
+        second.update(auto_demo_opened=False,demo_note='Manual-only mode: use DEMO BUY or DEMO SELL')
     return jsonify(second)
 @app.route('/api/v6/demo/<s>/<int:d>',methods=['POST'])
 def demo(s,d):
