@@ -2,6 +2,7 @@ import os, time, math, json, threading, uuid
 from collections import deque
 import requests
 from flask import Flask, jsonify, send_from_directory, request
+from visitor_stats import record_visit
 app=Flask(__name__)
 KEY=os.environ.get('OTCHARTS_API_KEY','').strip()
 HEADERS={'Authorization':'Bearer '+KEY}
@@ -971,6 +972,30 @@ def ensure():
 @app.route('/')
 def home():
     ensure(); return send_from_directory(app.root_path,'index.html',max_age=0)
+
+visitor_log_lock=threading.Lock()
+visitor_last_log=0
+@app.route('/api/visitors/heartbeat',methods=['POST'])
+def visitor_heartbeat():
+    global visitor_last_log
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict): return jsonify(error='Invalid session'),400
+    try:
+        counts=record_visit(data.get('session'))
+    except ValueError:
+        return jsonify(error='Invalid session'),400
+    except Exception as e:
+        print('VISITOR_COUNTER_ERROR',type(e).__name__,flush=True)
+        return jsonify(error='Visitor count unavailable'),503
+    now=time.time()
+    with visitor_log_lock:
+        if now-visitor_last_log>=60:
+            visitor_last_log=now
+            print('VISITOR_COUNTS total=%d today=%d active=%d' % (counts['total'],counts['today'],counts['active']),flush=True)
+    response=jsonify(total=counts['total'])
+    response.headers['Cache-Control']='no-store'
+    return response
+
 @app.route('/api/prices')
 def market():
     ensure()
