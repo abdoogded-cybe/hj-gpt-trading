@@ -623,6 +623,8 @@ def analyze_basic(s,d,now):
         if scale<=0 or abs(delta)>.5*scale or v*delta<-.25*scale:signals[name]=0
     baseline=analyze_indicators(s,d,now)
     benchmark=(1 if baseline['direction']=='BUY' else -1 if baseline['direction']=='SELL' else 0) if baseline.get('source_time')==tick['source_time'] else 0
+    # Blue display-only fallback: preserve actual technical votes from the same price snapshot.
+    r['blue_technical_tools']=[dict(name=x['name'],vote=x['vote'],value='BUY' if x['vote']==1 else 'SELL' if x['vote']==-1 else 'WAIT',context_value=x['value']) for x in baseline.get('tools',[]) if baseline.get('source_time')==tick['source_time']]
     research=[dict(name=k,**v,validated=is_validated(v)) for k,v in trial_rows.items()]
     active_signals={k:v for k,v in signals.items() if v}
     validated={k:v for k,v in active_signals.items() if is_validated(trial_rows[k])}
@@ -976,6 +978,33 @@ def market():
         now=time.time()
         live={s:p for s,p in prices.items() if fresh_tick(p,now,15)}
         return jsonify(bot='HJ GPT Trading',version='V8',mode='DEMO',status=state if live or state!='CONNECTED' else 'WAITING_FOR_TICKS',prices=live,history_status=status,candles={s:[b[3] for b in closed(s,60,now)] for s in SYMBOLS})
+def blue_candidate(first,second,confirmed,new_tick):
+    # Display-only assessment. Never changes the existing confirmed signal or opens orders.
+    def majority(row):
+        if not row.get('source_time'): return ('WAIT',0,0,'NONE',[])
+        primary=row.get('tools',[])
+        technical=row.get('blue_technical_tools',[])
+        buy=sum(x.get('vote')==1 for x in primary); sell=sum(x.get('vote')==-1 for x in primary)
+        source='PRICE ACTION'; tools=primary
+        if not buy and not sell:
+            source='TECHNICAL'; tools=technical
+            buy=sum(x.get('vote')==1 for x in tools); sell=sum(x.get('vote')==-1 for x in tools)
+        if buy==sell: return ('WAIT',buy,sell,source,tools)
+        return ('BUY' if buy>sell else 'SELL',buy,sell,source,tools)
+    direction,buy,sell,source,tools=majority(second)
+    prev,_,_,prev_source,_=majority(first)
+    if direction=='WAIT':
+        return dict(blue_direction='WAIT',blue_points=0,blue_buy=buy,blue_sell=sell,blue_source=source,blue_display_tools=tools,blue_review='NO CLEAR DIRECTION',blue_first=prev)
+    net=abs(buy-sell)
+    stable=new_tick and prev==direction and prev_source==source
+    verified=confirmed and direction==second.get('direction') and source=='PRICE ACTION'
+    # Three points require strong confirmed agreement; preliminary results remain visible.
+    cap=3 if stable and verified else 2 if stable else 1
+    if source=='TECHNICAL': cap=min(cap,2)
+    points=min(net,cap)
+    label='CONFIRMED' if verified else 'TWO-SCAN BIAS' if stable else 'PRELIMINARY'
+    return dict(blue_direction=direction,blue_points=points,blue_buy=buy,blue_sell=sell,blue_source=source,blue_display_tools=tools,blue_review=label,blue_first=prev)
+
 @app.route('/api/v6/scan/<s>/<int:d>')
 def scan(s,d):
     ensure()
@@ -996,6 +1025,7 @@ def scan(s,d):
     confirmed=(second['direction'] in ('BUY','SELL') and first['direction']==second['direction'] and after>before
                and first.get('test_phase')==second.get('test_phase')
                and bool(set(first.get('selected_strategies',[])) & set(second.get('selected_strategies',[]))))
+    second.update(blue_candidate(first,second,confirmed,after>before))
     second.update(first_scan=first['direction'],second_scan=second['direction'],confirmed=confirmed,new_tick=after>before)
     if not confirmed:
         why='No new source tick' if after<=before else 'Double scan not confirmed'
