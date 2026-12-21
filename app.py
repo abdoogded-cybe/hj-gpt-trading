@@ -1068,6 +1068,21 @@ def diag():
 def tick_api():
     ensure()
     with lock:return jsonify({s:{'count':len(ticks[s]),'latest':list(ticks[s])[-10:]} for s in SYMBOLS})
+@app.route('/api/blue-candles/<s>/<int:d>')
+def blue_candles(s,d):
+    ensure()
+    if s not in SYMBOLS or d not in FRAMES: return jsonify(error='Unsupported symbol or duration'),400
+    with lock:
+        now=time.time()
+        end=int(now//d)*d
+        bars=closed(s,d,now)[-45:]
+        rows=[dict(time=end-(len(bars)-n)*d,open=b[0],high=b[1],low=b[2],close=b[3],closed=True) for n,b in enumerate(bars)]
+        tick=prices.get(s)
+        partial=cache[s][d].get(end)
+        if partial and fresh_tick(tick,now,15):
+            rows.append(dict(time=end,open=partial[0],high=partial[1],low=partial[2],close=partial[3],closed=False))
+        return jsonify(asset=s,frame=d,closed_count=len(bars),candles=rows,server_time=now,connected=bool(state=='CONNECTED' and fresh_tick(tick,now,15)))
+
 @app.route('/api/short-candles')
 def short_api():
     ensure()
